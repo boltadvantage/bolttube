@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : ComponentActivity() {
     private var controller: ListenableFuture<MediaController>? = null
     val openPlayer = MutableStateFlow(false)
+    /** A channel link that was opened into the app and should be looked up in the search screen. */
+    val pendingSearch = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,23 +59,37 @@ class MainActivity : ComponentActivity() {
         controller = null
     }
 
-    /** Links shared or opened into the app go to the end of the queue. */
+    /**
+     * A link opened from another app (an email, a browser) plays right away;
+     * a link shared to BoltTube goes to the end of the queue. Channel links open in search.
+     */
     private fun handle(intent: Intent?) {
         intent ?: return
         if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) { openPlayer.value = true; return }
+        val opened = intent.action == Intent.ACTION_VIEW
         val text = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             Intent.ACTION_VIEW -> intent.dataString
             else -> null
         } ?: return
         val id = Yt.videoId(text)
-        if (id == null) { toast("Not a video link"); return }
+        if (id == null) {
+            if (Yt.looksLikeUrl(text) && Regex("/(channel/|c/|user/|@)").containsMatchIn(text)) pendingSearch.value = text
+            else toast("BoltTube can't open that link")
+            return
+        }
         App.bg {
-            val ok = runCatching {
-                if (Db.video(id) == null) Db.insertVideos(listOf(Yt.video(id)))
-                Db.addToQueue(id)
-            }.isSuccess
-            runOnUiThread { toast(if (ok) "Added to queue" else "Couldn't load that video") }
+            val video = runCatching {
+                Db.video(id) ?: Yt.video(id).also { Db.insertVideos(listOf(it)) }
+            }.getOrNull()
+            if (video != null && !opened) Db.addToQueue(id)
+            runOnUiThread {
+                when {
+                    video == null -> toast("Couldn't load that video")
+                    opened -> { PlayerController.play(video); openPlayer.value = true }
+                    else -> toast("Added to queue")
+                }
+            }
         }
     }
 

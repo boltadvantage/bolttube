@@ -76,6 +76,9 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
     val inboxCount by remember { Db.observe { Db.inbox().size } }.collectAsStateWithLifecycle(0)
     val queueCount by remember { Db.observe { Db.queue().size } }.collectAsStateWithLifecycle(0)
 
+    val pendingSearch by activity.pendingSearch.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingSearch) { if (pendingSearch != null) { tab = 2; channelId = null; adding = true; activity.openPlayer.value = false } }
+
     LaunchedEffect(current == null) { if (current == null) activity.openPlayer.value = false }
 
     Box(Modifier.fillMaxSize()) {
@@ -105,7 +108,7 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
         ) { pad ->
             Box(Modifier.fillMaxSize().padding(bottom = pad.calculateBottomPadding())) {
                 when {
-                    adding -> AddScreen(onBack = { adding = false })
+                    adding -> AddScreen(onBack = { adding = false }, initialQuery = pendingSearch, onInitialQueryUsed = { activity.pendingSearch.value = null })
                     channelId != null -> ChannelScreen(channelId!!, onBack = { channelId = null })
                     tab == 0 -> InboxScreen(onAdd = { tab = 2; adding = true })
                     tab == 1 -> QueueScreen()

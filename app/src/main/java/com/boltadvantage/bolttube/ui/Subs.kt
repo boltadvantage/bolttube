@@ -103,6 +103,20 @@ fun importSubscriptions(ctx: Context, uri: Uri): Int {
     return Yt.channelIds(text).count { id -> Db.addChannel(Channel(id, names[id] ?: id, null, now)) }
 }
 
+/**
+ * Android only lets an app open web links after the user allows it, under
+ * Settings > Apps > BoltTube > Open by default > Add link. This jumps to that screen.
+ */
+fun openLinkSettings(ctx: Context) {
+    val pkg = Uri.parse("package:${ctx.packageName}")
+    val intent = if (android.os.Build.VERSION.SDK_INT >= 31) android.content.Intent(android.provider.Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, pkg)
+    else android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+    runCatching { ctx.startActivity(intent) }.onFailure {
+        runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)) }
+    }
+    Toast.makeText(ctx, "Tap \"Add link\" and tick the YouTube addresses", Toast.LENGTH_LONG).show()
+}
+
 @Composable
 fun SubscriptionsScreen(onOpen: (String) -> Unit, onAdd: () -> Unit) {
     val channels by remember { Db.observe { Db.channels() } }.collectAsStateWithLifecycle(null)
@@ -123,6 +137,7 @@ fun SubscriptionsScreen(onOpen: (String) -> Unit, onAdd: () -> Unit) {
             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Import from file…") }, onClick = { menu = false; picker.launch(arrayOf("*/*")) })
+                DropdownMenuItem(text = { Text("Open YouTube links in BoltTube…") }, onClick = { menu = false; openLinkSettings(ctx) })
             }
         })
     }) { pad ->
@@ -148,7 +163,7 @@ fun SubscriptionsScreen(onOpen: (String) -> Unit, onAdd: () -> Unit) {
 }
 
 @Composable
-fun AddScreen(onBack: () -> Unit) {
+fun AddScreen(onBack: () -> Unit, initialQuery: String? = null, onInitialQueryUsed: () -> Unit = {}) {
     var query by rememberSaveable { mutableStateOf("") }
     var mode by rememberSaveable { mutableIntStateOf(0) } // 0 channels, 1 videos
     var busy by remember { mutableStateOf(false) }
@@ -160,7 +175,7 @@ fun AddScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(Unit) { if (initialQuery == null) focus.requestFocus() }
 
     fun search() {
         val q = query.trim()
@@ -183,6 +198,11 @@ fun AddScreen(onBack: () -> Unit) {
             }
             busy = false
         }
+    }
+
+    // a channel link opened from another app: look it up straight away
+    LaunchedEffect(initialQuery) {
+        if (initialQuery != null) { query = initialQuery; onInitialQueryUsed(); search() }
     }
 
     Scaffold(topBar = {
