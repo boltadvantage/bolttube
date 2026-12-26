@@ -176,3 +176,14 @@ fun EmptyState(title: String, body: String, action: @Composable (() -> Unit)? = 
         action?.invoke()
     }
 }
+
+/** Opens Android's share sheet with the video's YouTube link. */
+fun shareVideo(ctx: android.content.Context, v: Video) {
+    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+        .putExtra(android.content.Intent.EXTRA_TEXT, v.url)
+        .putExtra(android.content.Intent.EXTRA_SUBJECT, v.title)
+    val chooser = android.content.Intent.createChooser(send, null)
+        // BoltTube accepts shared links itself; no point offering it here
+        .putExtra(android.content.Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(android.content.ComponentName(ctx, com.boltadvantage.bolttube.MainActivity::class.java)))
+    ctx.startActivity(chooser)
+}

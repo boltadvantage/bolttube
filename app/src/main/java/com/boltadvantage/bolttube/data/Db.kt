@@ -53,15 +53,22 @@ object Db {
     private const val CCOLS = "id,name,avatar,added_at,new_action,last_checked"
 
     fun init(ctx: Context) {
-        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 1) {
+        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 2) {
             override fun onCreate(d: SQLiteDatabase) {
                 d.execSQL("CREATE TABLE channels(id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL, new_action INTEGER NOT NULL DEFAULT 0, last_checked INTEGER NOT NULL DEFAULT 0)")
                 d.execSQL("CREATE TABLE videos(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, published_at INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0, queue_pos INTEGER, position_ms INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0)")
                 d.execSQL("CREATE INDEX videos_channel ON videos(channel_id, published_at)")
                 d.execSQL("CREATE INDEX videos_inbox ON videos(in_inbox)")
                 d.execSQL("CREATE INDEX videos_queue ON videos(queue_pos)")
+                createSaved(d)
             }
-            override fun onUpgrade(d: SQLiteDatabase, old: Int, new: Int) {}
+            override fun onUpgrade(d: SQLiteDatabase, old: Int, new: Int) {
+                if (old < 2) createSaved(d)
+            }
+            private fun createSaved(d: SQLiteDatabase) {
+                d.execSQL("CREATE TABLE categories(name TEXT PRIMARY KEY COLLATE NOCASE, created_at INTEGER NOT NULL)")
+                d.execSQL("CREATE TABLE saved(video_id TEXT NOT NULL, category TEXT NOT NULL COLLATE NOCASE, saved_at INTEGER NOT NULL, PRIMARY KEY(video_id, category))")
+            }
         }
     }
 
@@ -105,7 +112,8 @@ object Db {
 
     fun deleteChannel(id: String) {
         db.delete("channels", "id=?", arrayOf(id))
-        db.delete("videos", "channel_id=? AND queue_pos IS NULL", arrayOf(id))
+        // queued and saved videos outlive the subscription
+        db.delete("videos", "channel_id=? AND queue_pos IS NULL AND id NOT IN (SELECT video_id FROM saved)", arrayOf(id))
         changed()
     }
 
@@ -194,4 +202,59 @@ object Db {
         else db.execSQL("UPDATE videos SET played=0 WHERE id=?", arrayOf(id))
         changed()
     }
+
+    // ---- saved videos, in categories the user names ("AI", "Solar", ...) ----
+    data class Category(val name: String, val count: Int, val newestId: String?)
+
+    fun categories(): List<Category> = query(
+        "SELECT c.name, COUNT(s.video_id), (SELECT video_id FROM saved WHERE category=c.name ORDER BY saved_at DESC LIMIT 1) " +
+            "FROM categories c LEFT JOIN saved s ON s.category=c.name GROUP BY c.name ORDER BY c.name COLLATE NOCASE",
+    ) { Category(it.getString(0), it.getInt(1), it.getString(2)) }
+
+    fun addCategory(name: String) {
+        val n = name.trim()
+        if (n.isEmpty()) return
+        db.execSQL("INSERT OR IGNORE INTO categories(name, created_at) VALUES(?, ?)", arrayOf<Any>(n, System.currentTimeMillis()))
+        changed()
+    }
+
+    fun renameCategory(old: String, new: String) {
+        val n = new.trim()
+        if (n.isEmpty() || n == old) return
+        db.beginTransaction()
+        try {
+            db.execSQL("INSERT OR IGNORE INTO categories(name, created_at) VALUES(?, ?)", arrayOf<Any>(n, System.currentTimeMillis()))
+            if (!n.equals(old, ignoreCase = true)) {
+                // renaming onto an existing category merges the two
+                db.execSQL("UPDATE OR IGNORE saved SET category=? WHERE category=?", arrayOf(n, old))
+                db.execSQL("DELETE FROM saved WHERE category=?", arrayOf(old))
+                db.execSQL("DELETE FROM categories WHERE name=?", arrayOf(old))
+            } else {
+                db.execSQL("UPDATE categories SET name=? WHERE name=?", arrayOf(n, old))
+                db.execSQL("UPDATE saved SET category=? WHERE category=?", arrayOf(n, old))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changed()
+    }
+
+    fun deleteCategory(name: String) {
+        db.execSQL("DELETE FROM saved WHERE category=?", arrayOf(name))
+        db.execSQL("DELETE FROM categories WHERE name=?", arrayOf(name))
+        changed()
+    }
+
+    /** The categories a video is saved in. */
+    fun savedIn(videoId: String): Set<String> = query("SELECT category FROM saved WHERE video_id=?", videoId) { it.getString(0) }.toSet()
+
+    fun setSaved(videoId: String, category: String, saved: Boolean) {
+        if (saved) db.execSQL("INSERT OR IGNORE INTO saved(video_id, category, saved_at) VALUES(?, ?, ?)", arrayOf<Any>(videoId, category, System.currentTimeMillis()))
+        else db.execSQL("DELETE FROM saved WHERE video_id=? AND category=?", arrayOf(videoId, category))
+        changed()
+    }
+
+    fun savedVideos(category: String): List<Video> = query(
+        "SELECT ${VCOLS.split(",").joinToString(",") { "v.$it" }} FROM saved s JOIN videos v ON v.id=s.video_id WHERE s.category=? ORDER BY s.saved_at DESC",
+        category, map = ::video,
+    )
 }

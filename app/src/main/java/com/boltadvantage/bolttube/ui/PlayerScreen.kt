@@ -22,7 +22,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -152,6 +155,14 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                var saving by remember { mutableStateOf(false) }
+                val isSaved by remember(v.id) { Db.observe { Db.savedIn(v.id).isNotEmpty() } }.collectAsStateWithLifecycle(false)
+                FilterChip(
+                    selected = isSaved, onClick = { saving = true }, label = { Text(if (isSaved) "Saved" else "Save") },
+                    leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, null) },
+                )
+                if (saving) SaveDialog(v, onDismiss = { saving = false })
+                AssistChip(onClick = { shareVideo(activity, v) }, label = { Text("Share") }, leadingIcon = { Icon(Icons.Default.Share, null) })
                 var speed by remember { mutableFloatStateOf(Prefs.speed) }
                 var speedMenu by remember { mutableStateOf(false) }
                 Box {

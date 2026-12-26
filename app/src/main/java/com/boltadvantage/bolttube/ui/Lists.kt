@@ -56,6 +56,9 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 /** Long-press / overflow menu shared by video lists. */
 @Composable
 fun VideoMenu(v: Video, expanded: Boolean, onDismiss: () -> Unit, inInboxList: Boolean = false) {
+    var saving by remember { mutableStateOf(false) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    if (saving) SaveDialog(v, onDismiss = { saving = false })
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         @Composable fun item(label: String, action: () -> Unit) =
             DropdownMenuItem(text = { Text(label) }, onClick = { onDismiss(); action() })
@@ -63,6 +66,8 @@ fun VideoMenu(v: Video, expanded: Boolean, onDismiss: () -> Unit, inInboxList: B
         item("Play next") { App.bg { Db.insertVideos(listOf(v)); Db.addToQueue(v.id, top = true) } }
         if (!v.queued) item("Add to end of queue") { App.bg { Db.insertVideos(listOf(v)); Db.addToQueue(v.id) } }
         else item("Remove from queue") { App.bg { Db.removeFromQueue(v.id) }; PlayerController.onRemovedFromQueue(v.id) }
+        item("Save to…") { saving = true }
+        item("Share link") { shareVideo(ctx, v) }
         if (inInboxList) item("Dismiss") { App.bg { Db.dismissInbox(v.id) } }
         if (v.played) item("Mark as unplayed") { App.bg { Db.markPlayed(v.id, false) } }
         else item("Mark as played") { App.bg { Db.markPlayed(v.id) }; PlayerController.onRemovedFromQueue(v.id) }

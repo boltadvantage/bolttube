@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -71,13 +72,14 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    var category by rememberSaveable { mutableStateOf<String?>(null) }
     val playerOpen by activity.openPlayer.collectAsStateWithLifecycle()
     val current by PlayerController.current.collectAsStateWithLifecycle()
     val inboxCount by remember { Db.observe { Db.inbox().size } }.collectAsStateWithLifecycle(0)
     val queueCount by remember { Db.observe { Db.queue().size } }.collectAsStateWithLifecycle(0)
 
     val pendingSearch by activity.pendingSearch.collectAsStateWithLifecycle()
-    LaunchedEffect(pendingSearch) { if (pendingSearch != null) { tab = 2; channelId = null; adding = true; activity.openPlayer.value = false } }
+    LaunchedEffect(pendingSearch) { if (pendingSearch != null) { tab = 3; category = null; channelId = null; adding = true; activity.openPlayer.value = false } }
 
     LaunchedEffect(current == null) { if (current == null) activity.openPlayer.value = false }
 
@@ -88,19 +90,24 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
                     current?.let { MiniPlayer(it) { activity.openPlayer.value = true } }
                     NavigationBar {
                         NavigationBarItem(
-                            selected = tab == 0, onClick = { tab = 0; channelId = null; adding = false },
+                            selected = tab == 0, onClick = { tab = 0; channelId = null; adding = false; category = null },
                             icon = { BadgedBox(badge = { if (inboxCount > 0) Badge { Text("$inboxCount") } }) { Icon(Icons.Default.Inbox, null) } },
                             label = { Text("Inbox") },
                         )
                         NavigationBarItem(
-                            selected = tab == 1, onClick = { tab = 1; channelId = null; adding = false },
+                            selected = tab == 1, onClick = { tab = 1; channelId = null; adding = false; category = null },
                             icon = { BadgedBox(badge = { if (queueCount > 0) Badge { Text("$queueCount") } }) { Icon(Icons.AutoMirrored.Filled.QueueMusic, null) } },
                             label = { Text("Queue") },
                         )
                         NavigationBarItem(
-                            selected = tab == 2, onClick = { tab = 2; channelId = null; adding = false },
+                            selected = tab == 2, onClick = { tab = 2; channelId = null; adding = false; category = null },
+                            icon = { Icon(Icons.Default.Bookmarks, null) },
+                            label = { Text("Saved") },
+                        )
+                        NavigationBarItem(
+                            selected = tab == 3, onClick = { tab = 3; channelId = null; adding = false; category = null },
                             icon = { Icon(Icons.Default.Subscriptions, null) },
-                            label = { Text("Subscriptions") },
+                            label = { Text("Channels") },
                         )
                     }
                 }
@@ -110,8 +117,10 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
                 when {
                     adding -> AddScreen(onBack = { adding = false }, initialQuery = pendingSearch, onInitialQueryUsed = { activity.pendingSearch.value = null })
                     channelId != null -> ChannelScreen(channelId!!, onBack = { channelId = null })
-                    tab == 0 -> InboxScreen(onAdd = { tab = 2; adding = true })
+                    category != null -> CategoryScreen(category!!, onBack = { category = null }, onRenamed = { category = it })
+                    tab == 0 -> InboxScreen(onAdd = { tab = 3; adding = true })
                     tab == 1 -> QueueScreen()
+                    tab == 2 -> SavedScreen(onOpen = { category = it })
                     else -> SubscriptionsScreen(onOpen = { channelId = it }, onAdd = { adding = true })
                 }
             }
@@ -119,8 +128,9 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
         if (playerOpen && current != null) PlayerScreen(activity, onClose = { activity.openPlayer.value = false })
     }
 
-    BackHandler(enabled = !playerOpen && (adding || channelId != null || tab != 0)) {
+    BackHandler(enabled = !playerOpen && (adding || channelId != null || category != null || tab != 0)) {
         when {
+            category != null -> category = null
             adding -> adding = false
             channelId != null -> channelId = null
             else -> tab = 0
