@@ -41,6 +41,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** A saved category being played through like a playlist: [ids] in play order, [index] is the one playing. */
+data class PlaylistRun(val category: String, val ids: List<String>, val index: Int)
+
 /**
  * Owns the one player in the app. The queue lives in the database, not in the player:
  * the playing video is always the first item of the queue, and when it ends it is marked
@@ -58,6 +61,11 @@ object PlayerController {
         private set
 
     val current = MutableStateFlow<Video?>(null)
+    /**
+     * Set while a saved category plays as a playlist. Playlist playback leaves the queue alone:
+     * nothing is marked played or removed, and every video starts from the beginning.
+     */
+    val playlist = MutableStateFlow<PlaylistRun?>(null)
     val loading = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
     val audioOnly = MutableStateFlow(false)
@@ -108,7 +116,7 @@ object PlayerController {
             override fun seekToNextMediaItem() = finishCurrent()
             override fun play() {
                 // nothing loaded yet (fresh app start): load the remembered video first
-                if (exo.mediaItemCount == 0 || exo.playbackState == Player.STATE_IDLE) current.value?.let { play(it) } else super.play()
+                if (exo.mediaItemCount == 0 || exo.playbackState == Player.STATE_IDLE) current.value?.let { play(it, playlist.value) } else super.play()
             }
         }
 
@@ -123,9 +131,22 @@ object PlayerController {
         scope.launch { current.value = withContext(Dispatchers.IO) { Db.queue().firstOrNull() } ?: current.value }
     }
 
-    /** Starts [v] now. It becomes the first item of the queue. */
-    fun play(v: Video) {
+    /** Plays a saved category through, starting at [start] (or the first video). */
+    fun playCategory(category: String, videos: List<Video>, start: Video? = null, shuffle: Boolean = false) {
+        if (videos.isEmpty()) return
+        var order = videos.map { it.id }
+        if (shuffle) {
+            order = order.shuffled()
+            if (start != null) order = listOf(start.id) + (order - start.id)
+        }
+        val index = if (start != null) order.indexOf(start.id).coerceAtLeast(0) else 0
+        play(videos.first { it.id == order[index] }, PlaylistRun(category, order, index))
+    }
+
+    /** Starts [v] now. Without a playlist [run] it becomes the first item of the queue. */
+    fun play(v: Video, run: PlaylistRun? = null) {
         saveProgress()
+        playlist.value = run
         loadJob?.cancel()
         exo.stop()
         current.value = v
@@ -135,14 +156,14 @@ object PlayerController {
             try {
                 val (stored, resolved) = withContext(Dispatchers.IO) {
                     Db.insertVideos(listOf(v.copy(inInbox = false, queuePos = null)))
-                    Db.moveToFront(v.id)
+                    if (run == null) Db.moveToFront(v.id)
                     val r = Yt.resolve(v.id, Prefs.maxHeight)
                     Db.setDuration(v.id, r.duration)
                     (Db.video(v.id) ?: v) to r
                 }
                 current.value = stored
                 val durationMs = resolved.duration * 1000
-                val startMs = stored.positionMs.takeIf { durationMs <= 0 || it < durationMs - 10_000 } ?: 0
+                val startMs = if (run != null) 0 else stored.positionMs.takeIf { durationMs <= 0 || it < durationMs - 10_000 } ?: 0
                 exo.setMediaSource(mediaSource(App.instance, stored, resolved), startMs)
                 exo.prepare()
                 exo.playWhenReady = true
@@ -163,6 +184,30 @@ object PlayerController {
         val v = current.value ?: return
         loadJob?.cancel()
         exo.stop()
+        val run = playlist.value
+        if (run != null) {
+            scope.launch {
+                // next video of the playlist that still exists; after the last one, back to the queue
+                val (index, next) = withContext(Dispatchers.IO) {
+                    var i = run.index + 1
+                    var found: Video? = null
+                    while (i < run.ids.size) { found = Db.video(run.ids[i]); if (found != null) break; i++ }
+                    i to found
+                }
+                // Repeat all: start the category over (reshuffled if Shuffle is on), using the toggles as they are now
+                val again = if (next == null) withContext(Dispatchers.IO) {
+                    val options = Db.category(run.category)
+                    if (options?.repeatAll == true) Db.savedVideos(run.category).let { if (options.shuffle) it.shuffled() else it } else emptyList()
+                } else emptyList()
+                if (next != null) play(next, run.copy(index = index))
+                else if (again.isNotEmpty()) play(again.first(), PlaylistRun(run.category, again.map { it.id }, 0))
+                else {
+                    stop()
+                    current.value = withContext(Dispatchers.IO) { Db.queue().firstOrNull() }
+                }
+            }
+            return
+        }
         scope.launch {
             val next = withContext(Dispatchers.IO) {
                 Db.markPlayed(v.id)
@@ -174,7 +219,7 @@ object PlayerController {
 
     /** Called when the playing video is removed from the queue by hand. */
     fun onRemovedFromQueue(id: String) {
-        if (current.value?.id != id) return
+        if (current.value?.id != id || playlist.value != null) return
         loadJob?.cancel()
         exo.stop()
         scope.launch {
@@ -188,10 +233,11 @@ object PlayerController {
         exo.clearMediaItems()
         loading.value = false
         current.value = null
+        playlist.value = null
     }
 
     fun saveProgress() {
-        if (!started) return
+        if (!started || playlist.value != null) return
         val v = current.value ?: return
         if (exo.mediaItemCount == 0 || exo.currentMediaItem?.mediaId != v.id) return
         val pos = exo.currentPosition
@@ -209,7 +255,7 @@ object PlayerController {
     }
 
     /** Reloads the playing video, e.g. after the quality setting changed. */
-    fun reload() { current.value?.let { play(it) } }
+    fun reload() { current.value?.let { play(it, playlist.value) } }
 
     private fun mediaSource(ctx: Context, v: Video, r: Resolved): MediaSource {
         // same HTTP client as the lookups, so streams are fetched from the address they were issued to

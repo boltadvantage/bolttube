@@ -3,6 +3,13 @@
 package com.boltadvantage.bolttube.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,11 +24,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BookmarkRemove
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -165,9 +176,28 @@ fun SavedScreen(onOpen: (String) -> Unit) {
     if (creating) NameDialog("New category", "", "Create", { creating = false }) { App.bg { Db.addCategory(it) } }
 }
 
+/** An icon switch: gray when off, green when on. A short message says what it does when tapped. */
+@Composable
+private fun ToggleIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, on: Boolean, onToggle: () -> Unit) {
+    val ctx = LocalContext.current
+    val green = Color(0xFF2EA043)
+    IconButton(
+        onClick = { onToggle(); Toast.makeText(ctx, "$label ${if (on) "off" else "on"}", Toast.LENGTH_SHORT).show() },
+        modifier = Modifier.background(if (on) green.copy(alpha = 0.16f) else Color.Transparent, CircleShape),
+    ) {
+        Icon(icon, "$label, ${if (on) "on" else "off"}", tint = if (on) green else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
+    }
+}
+
 @Composable
 fun CategoryScreen(category: String, onBack: () -> Unit, onRenamed: (String) -> Unit) {
     val videos by remember(category) { Db.observe { Db.savedVideos(category) } }.collectAsStateWithLifecycle(null)
+    val options by remember(category) { Db.observe { Db.category(category) } }.collectAsStateWithLifecycle(null)
+    val keepPlaying = options?.keepPlaying == true
+    val shuffle = options?.shuffle == true
+    val repeatAll = options?.repeatAll == true
+    val run by PlayerController.playlist.collectAsStateWithLifecycle()
+    val current by PlayerController.current.collectAsStateWithLifecycle()
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
@@ -195,10 +225,31 @@ fun CategoryScreen(category: String, onBack: () -> Unit, onRenamed: (String) -> 
                 EmptyState("No videos in $category", "Long-press any video and choose Save to…, or use Save in the player.")
             }
         } else LazyColumn(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
+            item(key = "\u0000controls") {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(onClick = { PlayerController.playCategory(category, list, shuffle = shuffle) }) {
+                        Icon(Icons.Default.PlayArrow, null, Modifier.padding(end = 6.dp))
+                        Text("Play all")
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    ToggleIcon(Icons.AutoMirrored.Filled.PlaylistPlay, "Keep playing", keepPlaying) { App.bg { Db.setCategoryOptions(category, keepPlaying = !keepPlaying) } }
+                    ToggleIcon(Icons.Default.Shuffle, "Shuffle", shuffle) { App.bg { Db.setCategoryOptions(category, shuffle = !shuffle) } }
+                    ToggleIcon(Icons.Default.Repeat, "Repeat all", repeatAll) { App.bg { Db.setCategoryOptions(category, repeatAll = !repeatAll) } }
+                }
+            }
             items(list, key = { it.id }) { v ->
                 var rowMenu by remember { mutableStateOf(false) }
                 SwipeRow(onSwipeLeft = { App.bg { Db.setSaved(v.id, category, false) } }, leftIcon = Icons.Default.BookmarkRemove, modifier = Modifier.animateItem()) {
-                    VideoRow(v.copy(played = false), onClick = { PlayerController.play(v) }, onLongClick = { rowMenu = true }) {
+                    VideoRow(
+                        v.copy(played = false),
+                        // with Keep playing on, a tap carries on through the category; otherwise it's a normal play
+                        onClick = { if (keepPlaying) PlayerController.playCategory(category, list, start = v, shuffle = shuffle) else PlayerController.play(v) },
+                        onLongClick = { rowMenu = true },
+                        highlighted = run?.category == category && current?.id == v.id,
+                    ) {
                         Box {
                             IconButton(onClick = { rowMenu = true }) { Icon(Icons.Default.MoreVert, "More") }
                             VideoMenu(v, rowMenu, { rowMenu = false })

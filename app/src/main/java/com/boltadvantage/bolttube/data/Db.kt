@@ -53,7 +53,7 @@ object Db {
     private const val CCOLS = "id,name,avatar,added_at,new_action,last_checked"
 
     fun init(ctx: Context) {
-        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 2) {
+        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 4) {
             override fun onCreate(d: SQLiteDatabase) {
                 d.execSQL("CREATE TABLE channels(id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL, new_action INTEGER NOT NULL DEFAULT 0, last_checked INTEGER NOT NULL DEFAULT 0)")
                 d.execSQL("CREATE TABLE videos(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, published_at INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0, queue_pos INTEGER, position_ms INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0)")
@@ -64,9 +64,16 @@ object Db {
             }
             override fun onUpgrade(d: SQLiteDatabase, old: Int, new: Int) {
                 if (old < 2) createSaved(d)
+                else {
+                    if (old < 3) {
+                        d.execSQL("ALTER TABLE categories ADD COLUMN keep_playing INTEGER NOT NULL DEFAULT 0")
+                        d.execSQL("ALTER TABLE categories ADD COLUMN shuffle INTEGER NOT NULL DEFAULT 0")
+                    }
+                    if (old < 4) d.execSQL("ALTER TABLE categories ADD COLUMN repeat_all INTEGER NOT NULL DEFAULT 0")
+                }
             }
             private fun createSaved(d: SQLiteDatabase) {
-                d.execSQL("CREATE TABLE categories(name TEXT PRIMARY KEY COLLATE NOCASE, created_at INTEGER NOT NULL)")
+                d.execSQL("CREATE TABLE categories(name TEXT PRIMARY KEY COLLATE NOCASE, created_at INTEGER NOT NULL, keep_playing INTEGER NOT NULL DEFAULT 0, shuffle INTEGER NOT NULL DEFAULT 0, repeat_all INTEGER NOT NULL DEFAULT 0)")
                 d.execSQL("CREATE TABLE saved(video_id TEXT NOT NULL, category TEXT NOT NULL COLLATE NOCASE, saved_at INTEGER NOT NULL, PRIMARY KEY(video_id, category))")
             }
         }
@@ -204,12 +211,23 @@ object Db {
     }
 
     // ---- saved videos, in categories the user names ("AI", "Solar", ...) ----
-    data class Category(val name: String, val count: Int, val newestId: String?)
+    /** [keepPlaying]: tapping a video plays on through the category like a playlist. [shuffle]: in random order. [repeatAll]: start over after the last one. */
+    data class Category(val name: String, val count: Int, val newestId: String?, val keepPlaying: Boolean = false, val shuffle: Boolean = false, val repeatAll: Boolean = false)
 
-    fun categories(): List<Category> = query(
-        "SELECT c.name, COUNT(s.video_id), (SELECT video_id FROM saved WHERE category=c.name ORDER BY saved_at DESC LIMIT 1) " +
-            "FROM categories c LEFT JOIN saved s ON s.category=c.name GROUP BY c.name ORDER BY c.name COLLATE NOCASE",
-    ) { Category(it.getString(0), it.getInt(1), it.getString(2)) }
+    private const val CATEGORY_SQL =
+        "SELECT c.name, COUNT(s.video_id), (SELECT video_id FROM saved WHERE category=c.name ORDER BY saved_at DESC LIMIT 1), c.keep_playing, c.shuffle, c.repeat_all " +
+            "FROM categories c LEFT JOIN saved s ON s.category=c.name"
+    private fun category(c: Cursor) = Category(c.getString(0), c.getInt(1), c.getString(2), c.getInt(3) != 0, c.getInt(4) != 0, c.getInt(5) != 0)
+
+    fun categories(): List<Category> = query("$CATEGORY_SQL GROUP BY c.name ORDER BY c.name COLLATE NOCASE", map = ::category)
+    fun category(name: String): Category? = query("$CATEGORY_SQL WHERE c.name=? GROUP BY c.name", name, map = ::category).firstOrNull()
+
+    fun setCategoryOptions(name: String, keepPlaying: Boolean? = null, shuffle: Boolean? = null, repeatAll: Boolean? = null) {
+        repeatAll?.let { db.execSQL("UPDATE categories SET repeat_all=? WHERE name=?", arrayOf<Any>(if (it) 1 else 0, name)) }
+        keepPlaying?.let { db.execSQL("UPDATE categories SET keep_playing=? WHERE name=?", arrayOf<Any>(if (it) 1 else 0, name)) }
+        shuffle?.let { db.execSQL("UPDATE categories SET shuffle=? WHERE name=?", arrayOf<Any>(if (it) 1 else 0, name)) }
+        changed()
+    }
 
     fun addCategory(name: String) {
         val n = name.trim()
@@ -223,7 +241,8 @@ object Db {
         if (n.isEmpty() || n == old) return
         db.beginTransaction()
         try {
-            db.execSQL("INSERT OR IGNORE INTO categories(name, created_at) VALUES(?, ?)", arrayOf<Any>(n, System.currentTimeMillis()))
+            // the new name inherits the playlist toggles
+            db.execSQL("INSERT OR IGNORE INTO categories(name, created_at, keep_playing, shuffle, repeat_all) SELECT ?, created_at, keep_playing, shuffle, repeat_all FROM categories WHERE name=?", arrayOf(n, old))
             if (!n.equals(old, ignoreCase = true)) {
                 // renaming onto an existing category merges the two
                 db.execSQL("UPDATE OR IGNORE saved SET category=? WHERE category=?", arrayOf(n, old))

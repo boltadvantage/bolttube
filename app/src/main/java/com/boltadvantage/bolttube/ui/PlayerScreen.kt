@@ -75,6 +75,10 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
     val audioOnly by PlayerController.audioOnly.collectAsStateWithLifecycle()
     val idle by PlayerController.idle.collectAsStateWithLifecycle()
     val queue by remember { Db.observe { Db.queue() } }.collectAsStateWithLifecycle(emptyList())
+    val run by PlayerController.playlist.collectAsStateWithLifecycle()
+    val playlistNext by remember(run) {
+        Db.observe { run?.let { r -> r.ids.drop(r.index + 1).mapNotNull { Db.video(it) } } ?: emptyList() }
+    }.collectAsStateWithLifecycle(emptyList())
     val playing = rememberIsPlaying()
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val v = current ?: return
@@ -190,16 +194,26 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                     selected = audioOnly, onClick = { PlayerController.setAudioOnly(!audioOnly) },
                     label = { Text("Audio only") }, leadingIcon = { Icon(Icons.Default.Headphones, null) },
                 )
-                AssistChip(onClick = { PlayerController.finishCurrent() }, label = { Text("Done, next") }, leadingIcon = { Icon(Icons.Default.SkipNext, null) })
+                AssistChip(onClick = { PlayerController.finishCurrent() }, label = { Text(if (run != null) "Next" else "Done, next") }, leadingIcon = { Icon(Icons.Default.SkipNext, null) })
             }
-            val upNext = queue.filter { it.id != v.id }
+            val r = run
+            val upNext = if (r != null) playlistNext else queue.filter { it.id != v.id }
             Text(
-                if (upNext.isEmpty()) "Nothing else in the queue" else "Up next",
+                when {
+                    r != null && upNext.isEmpty() -> "Last video in ${r.category}"
+                    r != null -> "Up next in ${r.category}"
+                    upNext.isEmpty() -> "Nothing else in the queue"
+                    else -> "Up next"
+                },
                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 4.dp),
             )
             LazyColumn(Modifier.fillMaxSize()) {
-                items(upNext, key = { it.id }) { item -> VideoRow(item, onClick = { PlayerController.play(item) }) }
+                items(upNext, key = { it.id }) { item ->
+                    VideoRow(if (r != null) item.copy(played = false, positionMs = 0) else item, onClick = {
+                        if (r != null) PlayerController.play(item, r.copy(index = r.ids.indexOf(item.id))) else PlayerController.play(item)
+                    })
+                }
             }
         }
     }
