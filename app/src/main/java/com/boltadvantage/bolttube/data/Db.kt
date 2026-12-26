@@ -1,0 +1,197 @@
+package com.boltadvantage.bolttube.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+
+/** What happens to a channel's new videos. */
+object NewAction { const val INBOX = 0; const val QUEUE = 1; const val NOTHING = 2 }
+
+data class Channel(
+    val id: String,
+    val name: String,
+    val avatar: String?,
+    val addedAt: Long,
+    val newAction: Int = NewAction.INBOX,
+    val lastChecked: Long = 0,
+) {
+    val url get() = "https://www.youtube.com/channel/$id"
+}
+
+data class Video(
+    val id: String,
+    val channelId: String,
+    val channelName: String,
+    val title: String,
+    val publishedAt: Long,
+    val duration: Long = 0, // seconds, 0 = unknown
+    val inInbox: Boolean = false,
+    val queuePos: Long? = null,
+    val positionMs: Long = 0,
+    val played: Boolean = false,
+) {
+    val thumb get() = "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+    val url get() = "https://www.youtube.com/watch?v=$id"
+    val queued get() = queuePos != null
+}
+
+object Db {
+    private lateinit var helper: SQLiteOpenHelper
+    private val tick = MutableStateFlow(0L)
+    private val db: SQLiteDatabase get() = helper.writableDatabase
+
+    private const val VCOLS = "id,channel_id,channel_name,title,published_at,duration,in_inbox,queue_pos,position_ms,played"
+    private const val CCOLS = "id,name,avatar,added_at,new_action,last_checked"
+
+    fun init(ctx: Context) {
+        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 1) {
+            override fun onCreate(d: SQLiteDatabase) {
+                d.execSQL("CREATE TABLE channels(id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL, new_action INTEGER NOT NULL DEFAULT 0, last_checked INTEGER NOT NULL DEFAULT 0)")
+                d.execSQL("CREATE TABLE videos(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, published_at INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0, queue_pos INTEGER, position_ms INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0)")
+                d.execSQL("CREATE INDEX videos_channel ON videos(channel_id, published_at)")
+                d.execSQL("CREATE INDEX videos_inbox ON videos(in_inbox)")
+                d.execSQL("CREATE INDEX videos_queue ON videos(queue_pos)")
+            }
+            override fun onUpgrade(d: SQLiteDatabase, old: Int, new: Int) {}
+        }
+    }
+
+    private fun changed() = tick.update { it + 1 }
+
+    /** Re-runs [q] whenever anything in the database changes. */
+    fun <T> observe(q: () -> T): Flow<T> = tick.map { q() }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    private fun <T> query(sql: String, vararg args: String, map: (Cursor) -> T): List<T> =
+        db.rawQuery(sql, args).use { c -> buildList { while (c.moveToNext()) add(map(c)) } }
+
+    private fun video(c: Cursor) = Video(
+        c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getLong(5),
+        c.getInt(6) != 0, if (c.isNull(7)) null else c.getLong(7), c.getLong(8), c.getInt(9) != 0,
+    )
+    private fun channel(c: Cursor) = Channel(c.getString(0), c.getString(1), c.getString(2), c.getLong(3), c.getInt(4), c.getLong(5))
+
+    // ---- channels ----
+    fun channels(): List<Channel> = query("SELECT $CCOLS FROM channels ORDER BY name COLLATE NOCASE", map = ::channel)
+    fun channel(id: String): Channel? = query("SELECT $CCOLS FROM channels WHERE id=?", id, map = ::channel).firstOrNull()
+
+    fun addChannel(c: Channel): Boolean {
+        val v = ContentValues().apply {
+            put("id", c.id); put("name", c.name); put("avatar", c.avatar); put("added_at", c.addedAt)
+            put("new_action", c.newAction); put("last_checked", c.lastChecked)
+        }
+        val added = db.insertWithOnConflict("channels", null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        if (added) changed()
+        return added
+    }
+
+    fun updateChannel(id: String, name: String? = null, avatar: String? = null, lastChecked: Long? = null, newAction: Int? = null) {
+        val v = ContentValues()
+        name?.let { v.put("name", it) }; avatar?.let { v.put("avatar", it) }
+        lastChecked?.let { v.put("last_checked", it) }; newAction?.let { v.put("new_action", it) }
+        if (v.size() == 0) return
+        db.update("channels", v, "id=?", arrayOf(id))
+        if (name != null) db.execSQL("UPDATE videos SET channel_name=? WHERE channel_id=?", arrayOf(name, id))
+        changed()
+    }
+
+    fun deleteChannel(id: String) {
+        db.delete("channels", "id=?", arrayOf(id))
+        db.delete("videos", "channel_id=? AND queue_pos IS NULL", arrayOf(id))
+        changed()
+    }
+
+    // ---- videos ----
+    fun inbox(): List<Video> = query("SELECT $VCOLS FROM videos WHERE in_inbox=1 ORDER BY published_at DESC", map = ::video)
+    fun queue(): List<Video> = query("SELECT $VCOLS FROM videos WHERE queue_pos IS NOT NULL ORDER BY queue_pos", map = ::video)
+    fun channelVideos(channelId: String): List<Video> =
+        query("SELECT $VCOLS FROM videos WHERE channel_id=? ORDER BY published_at DESC", channelId, map = ::video)
+    fun video(id: String): Video? = query("SELECT $VCOLS FROM videos WHERE id=?", id, map = ::video).firstOrNull()
+
+    fun existingIds(ids: List<String>): Set<String> {
+        if (ids.isEmpty()) return emptySet()
+        val marks = ids.joinToString(",") { "?" }
+        return query("SELECT id FROM videos WHERE id IN ($marks)", *ids.toTypedArray()) { it.getString(0) }.toSet()
+    }
+
+    /** Inserts videos that aren't stored yet; flags (inbox / queue) come from the Video itself. */
+    fun insertVideos(videos: List<Video>, appendToQueue: Set<String> = emptySet()) {
+        if (videos.isEmpty()) return
+        db.beginTransaction()
+        try {
+            var next = maxQueuePos() + 1
+            for (x in videos) {
+                val v = ContentValues().apply {
+                    put("id", x.id); put("channel_id", x.channelId); put("channel_name", x.channelName); put("title", x.title)
+                    put("published_at", x.publishedAt); put("duration", x.duration); put("in_inbox", if (x.inInbox) 1 else 0)
+                    if (x.id in appendToQueue) put("queue_pos", next++)
+                }
+                db.insertWithOnConflict("videos", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changed()
+    }
+
+    fun setDuration(id: String, seconds: Long) {
+        if (seconds <= 0) return
+        db.execSQL("UPDATE videos SET duration=? WHERE id=? AND duration<>?", arrayOf<Any>(seconds, id, seconds)); changed()
+    }
+
+    private fun maxQueuePos(): Long = db.rawQuery("SELECT COALESCE(MAX(queue_pos),0) FROM videos", null).use { it.moveToFirst(); it.getLong(0) }
+    private fun minQueuePos(): Long = db.rawQuery("SELECT COALESCE(MIN(queue_pos),0) FROM videos", null).use { it.moveToFirst(); it.getLong(0) }
+
+    /** Adds to the queue (and takes it out of the inbox). [top] puts it right after the playing item. */
+    fun addToQueue(id: String, top: Boolean = false) {
+        if (top) {
+            val q = queue().map { it.id }.filter { it != id }
+            reorderQueue(if (q.isEmpty()) listOf(id) else listOf(q.first(), id) + q.drop(1), notify = false)
+            db.execSQL("UPDATE videos SET in_inbox=0, played=0 WHERE id=?", arrayOf(id))
+        } else {
+            db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=COALESCE(queue_pos, ?) WHERE id=?", arrayOf<Any>(maxQueuePos() + 1, id))
+        }
+        changed()
+    }
+
+    /** Moves a video to the very front of the queue: it is the one playing now. */
+    fun moveToFront(id: String) {
+        db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=? WHERE id=?", arrayOf<Any>(minQueuePos() - 1, id)); changed()
+    }
+
+    fun removeFromQueue(id: String) { db.execSQL("UPDATE videos SET queue_pos=NULL WHERE id=?", arrayOf(id)); changed() }
+    fun dismissInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=0 WHERE id=?", arrayOf(id)); changed() }
+    fun restoreInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=1, queue_pos=NULL WHERE id=?", arrayOf(id)); changed() }
+    fun clearInbox() { db.execSQL("UPDATE videos SET in_inbox=0 WHERE in_inbox=1"); changed() }
+    fun inboxAllToQueue() {
+        // oldest first, so the queue plays in publishing order
+        query("SELECT id FROM videos WHERE in_inbox=1 ORDER BY published_at") { it.getString(0) }.forEach {
+            db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=COALESCE(queue_pos, ?) WHERE id=?", arrayOf(maxQueuePos() + 1, it))
+        }
+        changed()
+    }
+
+    fun reorderQueue(ids: List<String>, notify: Boolean = true) {
+        db.beginTransaction()
+        try {
+            ids.forEachIndexed { i, id -> db.execSQL("UPDATE videos SET queue_pos=? WHERE id=?", arrayOf<Any>((i + 1).toLong(), id)) }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (notify) changed()
+    }
+
+    fun savePosition(id: String, ms: Long) { db.execSQL("UPDATE videos SET position_ms=? WHERE id=?", arrayOf<Any>(ms, id)); changed() }
+
+    fun markPlayed(id: String, played: Boolean = true) {
+        if (played) db.execSQL("UPDATE videos SET played=1, position_ms=0, queue_pos=NULL, in_inbox=0 WHERE id=?", arrayOf(id))
+        else db.execSQL("UPDATE videos SET played=0 WHERE id=?", arrayOf(id))
+        changed()
+    }
+}

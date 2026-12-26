@@ -1,0 +1,252 @@
+@file:OptIn(UnstableApi::class)
+
+package com.boltadvantage.bolttube.playback
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import com.boltadvantage.bolttube.App
+import com.boltadvantage.bolttube.MainActivity
+import com.boltadvantage.bolttube.Prefs
+import com.boltadvantage.bolttube.data.Db
+import com.boltadvantage.bolttube.data.Video
+import com.boltadvantage.bolttube.yt.Resolved
+import com.boltadvantage.bolttube.yt.Yt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Owns the one player in the app. The queue lives in the database, not in the player:
+ * the playing video is always the first item of the queue, and when it ends it is marked
+ * played, leaves the queue, and the next one starts.
+ */
+object PlayerController {
+    private val scope = MainScope()
+    private var loadJob: Job? = null
+    private var started = false
+
+    lateinit var exo: ExoPlayer
+        private set
+    /** The player as the UI and the notification see it: "next" skips to the next queue item. */
+    lateinit var player: Player
+        private set
+
+    val current = MutableStateFlow<Video?>(null)
+    val loading = MutableStateFlow(false)
+    val error = MutableStateFlow<String?>(null)
+    val audioOnly = MutableStateFlow(false)
+    /** False while nothing is loaded into the player (e.g. right after the app starts). */
+    val idle = MutableStateFlow(true)
+    private var inBackground = false
+
+    /** Must be called on the main thread. Safe to call more than once. */
+    fun ensure(ctx: Context) {
+        if (started) return
+        started = true
+        val app = ctx.applicationContext
+        exo = ExoPlayer.Builder(app)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(30_000)
+            .build()
+        exo.playbackParameters = PlaybackParameters(Prefs.speed)
+        audioOnly.value = Prefs.audioOnly
+        applyVideoEnabled()
+
+        exo.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                idle.value = state == Player.STATE_IDLE
+                if (state == Player.STATE_ENDED) finishCurrent()
+                if (state == Player.STATE_READY) {
+                    val v = current.value ?: return
+                    val d = exo.duration
+                    if (d > 0 && v.duration == 0L) App.bg { Db.setDuration(v.id, d / 1000) }
+                }
+            }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) saveProgress() }
+            override fun onPlaybackParametersChanged(p: PlaybackParameters) { Prefs.speed = p.speed }
+            override fun onPlayerError(e: PlaybackException) {
+                saveProgress()
+                error.value = "Playback failed: ${e.errorCodeName}"
+            }
+        })
+
+        player = object : ForwardingPlayer(exo) {
+            private val extra = intArrayOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().buildUpon().addAll(*extra).build()
+            override fun isCommandAvailable(command: Int) = command in extra || super.isCommandAvailable(command)
+            override fun hasNextMediaItem() = true
+            override fun seekToNext() = finishCurrent()
+            override fun seekToNextMediaItem() = finishCurrent()
+            override fun play() {
+                // nothing loaded yet (fresh app start): load the remembered video first
+                if (exo.mediaItemCount == 0 || exo.playbackState == Player.STATE_IDLE) current.value?.let { play(it) } else super.play()
+            }
+        }
+
+        // remember the position every few seconds while playing
+        scope.launch {
+            while (true) {
+                delay(5000)
+                if (exo.isPlaying) saveProgress()
+            }
+        }
+        // show the head of the queue in the mini player after an app restart
+        scope.launch { current.value = withContext(Dispatchers.IO) { Db.queue().firstOrNull() } ?: current.value }
+    }
+
+    /** Starts [v] now. It becomes the first item of the queue. */
+    fun play(v: Video) {
+        saveProgress()
+        loadJob?.cancel()
+        exo.stop()
+        current.value = v
+        loading.value = true
+        error.value = null
+        loadJob = scope.launch {
+            try {
+                val (stored, resolved) = withContext(Dispatchers.IO) {
+                    Db.insertVideos(listOf(v.copy(inInbox = false, queuePos = null)))
+                    Db.moveToFront(v.id)
+                    val r = Yt.resolve(v.id, Prefs.maxHeight)
+                    Db.setDuration(v.id, r.duration)
+                    (Db.video(v.id) ?: v) to r
+                }
+                current.value = stored
+                val durationMs = resolved.duration * 1000
+                val startMs = stored.positionMs.takeIf { durationMs <= 0 || it < durationMs - 10_000 } ?: 0
+                exo.setMediaSource(mediaSource(App.instance, stored, resolved), startMs)
+                exo.prepare()
+                exo.playWhenReady = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error.value = e.message ?: e.javaClass.simpleName
+            } finally {
+                if (loadJob?.isCancelled != true) loading.value = false
+            }
+        }
+    }
+
+    fun toggle() { if (exo.isPlaying) exo.pause() else player.play() }
+
+    /** Marks the playing video as played and moves on to the next one in the queue. */
+    fun finishCurrent() {
+        val v = current.value ?: return
+        loadJob?.cancel()
+        exo.stop()
+        scope.launch {
+            val next = withContext(Dispatchers.IO) {
+                Db.markPlayed(v.id)
+                Db.queue().firstOrNull()
+            }
+            if (next != null) play(next) else stop()
+        }
+    }
+
+    /** Called when the playing video is removed from the queue by hand. */
+    fun onRemovedFromQueue(id: String) {
+        if (current.value?.id != id) return
+        loadJob?.cancel()
+        exo.stop()
+        scope.launch {
+            val next = withContext(Dispatchers.IO) { Db.queue().firstOrNull() }
+            if (next != null && exo.playWhenReady) play(next) else { stop(); current.value = next }
+        }
+    }
+
+    private fun stop() {
+        exo.stop()
+        exo.clearMediaItems()
+        loading.value = false
+        current.value = null
+    }
+
+    fun saveProgress() {
+        if (!started) return
+        val v = current.value ?: return
+        if (exo.mediaItemCount == 0 || exo.currentMediaItem?.mediaId != v.id) return
+        val pos = exo.currentPosition
+        if (pos > 0) App.bg { Db.savePosition(v.id, pos) }
+    }
+
+    fun setAudioOnly(on: Boolean) { Prefs.audioOnly = on; audioOnly.value = on; applyVideoEnabled() }
+
+    /** In the background the video track is switched off, so only audio is downloaded. */
+    fun setInBackground(bg: Boolean) { inBackground = bg; if (started) applyVideoEnabled() }
+
+    private fun applyVideoEnabled() {
+        val off = audioOnly.value || inBackground
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, off).build()
+    }
+
+    /** Reloads the playing video, e.g. after the quality setting changed. */
+    fun reload() { current.value?.let { play(it) } }
+
+    private fun mediaSource(ctx: Context, v: Video, r: Resolved): MediaSource {
+        // same HTTP client as the lookups, so streams are fetched from the address they were issued to
+        val http = OkHttpDataSource.Factory(Yt.http).setUserAgent(Yt.UA)
+        val factory = ChunkedDataSource.Factory(DefaultDataSource.Factory(ctx, http))
+        val meta = MediaMetadata.Builder().setTitle(v.title).setArtist(v.channelName)
+            .setArtworkUri(Uri.parse("https://i.ytimg.com/vi/${v.id}/hqdefault.jpg")).build()
+        fun item(url: String) = MediaItem.Builder().setMediaId(v.id).setUri(url).setMediaMetadata(meta).build()
+        fun progressive(url: String) = ProgressiveMediaSource.Factory(factory).createMediaSource(item(url))
+        return when {
+            r.hls != null -> HlsMediaSource.Factory(factory).createMediaSource(item(r.hls))
+            r.video != null && r.audio != null -> MergingMediaSource(progressive(r.video), progressive(r.audio))
+            else -> progressive(r.video ?: r.audio!!)
+        }
+    }
+}
+
+/** Keeps playback alive in the background and provides the media notification / lock screen controls. */
+class PlaybackService : MediaSessionService() {
+    private var session: MediaSession? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        PlayerController.ensure(this)
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        session = MediaSession.Builder(this, PlayerController.player).setSessionActivity(open).build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+    override fun onDestroy() {
+        PlayerController.saveProgress()
+        session?.release() // the player itself is app-wide and stays
+        session = null
+        super.onDestroy()
+    }
+}

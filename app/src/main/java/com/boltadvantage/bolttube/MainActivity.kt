@@ -1,0 +1,83 @@
+package com.boltadvantage.bolttube
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.boltadvantage.bolttube.data.Db
+import com.boltadvantage.bolttube.playback.PlaybackService
+import com.boltadvantage.bolttube.playback.PlayerController
+import com.boltadvantage.bolttube.ui.AppRoot
+import com.boltadvantage.bolttube.yt.Refresher
+import com.boltadvantage.bolttube.yt.Yt
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.flow.MutableStateFlow
+
+class MainActivity : ComponentActivity() {
+    private var controller: ListenableFuture<MediaController>? = null
+    val openPlayer = MutableStateFlow(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        PlayerController.ensure(this)
+        setContent { AppRoot(this) }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        handle(intent)
+        if (savedInstanceState == null) App.bg { Refresher.refreshAll() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        PlayerController.setInBackground(false)
+        // Being connected keeps the playback service bound; it shows the media notification while playing.
+        controller = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java))).buildAsync()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        PlayerController.setInBackground(true)
+        PlayerController.saveProgress()
+        controller?.let { MediaController.releaseFuture(it) }
+        controller = null
+    }
+
+    /** Links shared or opened into the app go to the end of the queue. */
+    private fun handle(intent: Intent?) {
+        intent ?: return
+        if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) { openPlayer.value = true; return }
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> null
+        } ?: return
+        val id = Yt.videoId(text)
+        if (id == null) { toast("Not a video link"); return }
+        App.bg {
+            val ok = runCatching {
+                if (Db.video(id) == null) Db.insertVideos(listOf(Yt.video(id)))
+                Db.addToQueue(id)
+            }.isSuccess
+            runOnUiThread { toast(if (ok) "Added to queue" else "Couldn't load that video") }
+        }
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    companion object { const val EXTRA_OPEN_PLAYER = "open_player" }
+}
