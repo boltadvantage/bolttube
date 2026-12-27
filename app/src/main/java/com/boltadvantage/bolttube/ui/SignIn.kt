@@ -59,7 +59,7 @@ fun SignInFlow() {
                         "• You sign in on Google's own page. BoltTube never sees your password and keeps the session on this phone only.\n\n" +
                         "• Google will know that your account asked for those videos. Subscriptions, searches and all other playback stay anonymous.\n\n" +
                         "• A separate Google account just for this keeps it apart from your main one.\n\n" +
-                        "You can sign out at any time from the menu on the Channels tab."
+                        "You can sign out at any time in Settings."
                 )
             },
             confirmButton = { TextButton(onClick = { agreed = true }) { Text("Continue") } },

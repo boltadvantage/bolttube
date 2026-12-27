@@ -99,6 +99,7 @@ object Refresher {
 class RefreshWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         Refresher.refreshAll()
+        com.boltadvantage.bolttube.data.Downloads.prune() // also the hourly sweep for "delete 7 days after playing"
         return Result.success()
     }
 

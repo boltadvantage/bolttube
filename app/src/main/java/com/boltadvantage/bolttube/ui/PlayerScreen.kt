@@ -8,6 +8,25 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.BrightnessMedium
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.text.style.TextOverflow
+import com.boltadvantage.bolttube.App
+import com.boltadvantage.bolttube.data.Db.DownloadState
+import com.boltadvantage.bolttube.data.Downloads
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,7 +84,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.boltadvantage.bolttube.MainActivity
-import com.boltadvantage.bolttube.Prefs
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.playback.PlayerController
 import com.boltadvantage.bolttube.yt.Account
@@ -85,6 +103,10 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
         Db.observe { run?.let { r -> r.ids.drop(r.index + 1).mapNotNull { Db.video(it) } } ?: emptyList() }
     }.collectAsStateWithLifecycle(emptyList())
     val playing = rememberIsPlaying()
+    val upNext by PlayerController.upNext.collectAsStateWithLifecycle()
+    // shown for a moment while a thumb slides along a screen edge: which control, and its level from 0 to 1
+    var edgeLevel by remember { mutableStateOf<Pair<Boolean, Float>?>(null) }
+    LaunchedEffect(edgeLevel) { if (edgeLevel != null) { delay(900); edgeLevel = null } }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val v = current ?: return
 
@@ -100,10 +122,38 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
         }
         onDispose { insets.show(WindowInsetsCompat.Type.systemBars()) }
     }
-    DisposableEffect(Unit) { onDispose { leaveFullscreen() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            leaveFullscreen()
+            // hand the brightness back to the system
+            activity.window.attributes = activity.window.attributes.apply { screenBrightness = android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
+        }
+    }
+    val audio = remember { activity.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager }
+    // volume as a fraction while a drag is going on, so small movements add up between the phone's volume steps
+    var volumeDrag by remember { mutableFloatStateOf(-1f) }
+    fun changeBrightness(delta: Float) {
+        val lp = activity.window.attributes
+        val now = if (lp.screenBrightness >= 0) lp.screenBrightness
+        else runCatching { android.provider.Settings.System.getInt(activity.contentResolver, android.provider.Settings.System.SCREEN_BRIGHTNESS) / 255f }.getOrDefault(0.5f)
+        lp.screenBrightness = (now + delta).coerceIn(0.01f, 1f)
+        activity.window.attributes = lp
+        edgeLevel = true to lp.screenBrightness
+    }
+    fun changeVolume(delta: Float) {
+        val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        if (volumeDrag < 0) volumeDrag = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).toFloat() / max
+        volumeDrag = (volumeDrag + delta).coerceIn(0f, 1f)
+        audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, Math.round(volumeDrag * max), 0)
+        edgeLevel = false to volumeDrag
+    }
 
     val video: @Composable (Modifier) -> Unit = { modifier ->
-        Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
+        Box(
+            modifier.background(Color.Black)
+                .edgeDrags(enabled = landscape, onLeft = ::changeBrightness, onRight = ::changeVolume, onEnd = { volumeDrag = -1f }),
+            contentAlignment = Alignment.Center,
+        ) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -117,7 +167,11 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                         }
                     }
                 },
-                update = { it.keepScreenOn = playing },
+                update = {
+                    it.keepScreenOn = playing
+                    // the countdown card has the corner to itself: no player controls underneath it
+                    it.useController = upNext == null
+                },
                 onRelease = { it.player = null },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -143,6 +197,30 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                     }
                 }
             }
+            upNext?.let { next ->
+                Column(
+                    Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 14.dp).width(250.dp)
+                        .background(Color.Black.copy(alpha = 0.85f), RoundedCornerShape(12.dp)).padding(start = 14.dp, end = 6.dp, top = 10.dp),
+                ) {
+                    Text("Up next in ${next.seconds}", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium)
+                    Text(next.video.title, color = Color.White, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.align(Alignment.End)) {
+                        val white = ButtonDefaults.textButtonColors(contentColor = Color.White)
+                        TextButton(onClick = { PlayerController.stopHere() }, colors = white) { Text("Cancel") }
+                        TextButton(onClick = { PlayerController.finishCurrent() }, colors = white) { Text("Play now") }
+                    }
+                }
+            }
+            edgeLevel?.let { (brightness, level) ->
+                Row(
+                    Modifier.background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(24.dp)).padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(if (brightness) Icons.Default.BrightnessMedium else Icons.AutoMirrored.Filled.VolumeUp, if (brightness) "Brightness" else "Volume", tint = Color.White)
+                    Text("${Math.round(level * 100)}%", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+            PlayedLine(v.id, Modifier.align(Alignment.BottomCenter))
         }
     }
 
@@ -171,7 +249,7 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                 SmallIcon(if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, if (isSaved) "Saved" else "Save", on = isSaved) { saving = true }
                 if (saving) SaveDialog(v, onDismiss = { saving = false })
                 SmallIcon(Icons.Default.Share, "Share") { shareVideo(activity, v) }
-                var speed by remember { mutableFloatStateOf(Prefs.speed) }
+                var speed by remember { mutableFloatStateOf(PlayerController.exo.playbackParameters.speed) }
                 var speedMenu by remember { mutableStateOf(false) }
                 Box {
                     SmallText("${trim(speed)}×", "Playback speed") { speedMenu = true }
@@ -181,7 +259,7 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                         }
                     }
                 }
-                var quality by remember { mutableIntStateOf(Prefs.maxHeight) }
+                var quality by remember { mutableIntStateOf(PlayerController.maxHeight) }
                 var qualityMenu by remember { mutableStateOf(false) }
                 Box {
                     SmallText("${quality}p", "Highest video quality") { qualityMenu = true }
@@ -189,9 +267,25 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                         listOf(360, 480, 720, 1080, 1440, 2160).forEach { q ->
                             DropdownMenuItem(text = { Text("Up to ${q}p") }, onClick = {
                                 qualityMenu = false
-                                if (q != quality) { quality = q; Prefs.maxHeight = q; PlayerController.reload() }
+                                if (q != quality) { quality = q; PlayerController.maxHeight = q; PlayerController.reload() }
                             })
                         }
+                    }
+                }
+                val download by remember(v.id) { Db.observe { Db.download(v.id) } }.collectAsStateWithLifecycle(null)
+                val d = download
+                when (d?.state) {
+                    null, DownloadState.FAILED -> SmallIcon(Icons.Default.Download, "Download") {
+                        App.bg { Downloads.request(v.id) }
+                        android.widget.Toast.makeText(activity, "Downloading for offline", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    DownloadState.DONE -> SmallIcon(Icons.Default.DownloadDone, "Downloaded. Tap to remove", on = true) {
+                        App.bg { Downloads.remove(v.id) }
+                        android.widget.Toast.makeText(activity, "Download removed", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    else -> SmallText(if (d.state == DownloadState.RUNNING) "${d.percent}%" else "…", "Downloading. Tap to cancel") {
+                        App.bg { Downloads.remove(v.id) }
+                        android.widget.Toast.makeText(activity, "Download cancelled", android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
                 SmallIcon(Icons.Default.Headphones, "Audio only", on = audioOnly) { PlayerController.setAudioOnly(!audioOnly) }
@@ -221,6 +315,56 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
 }
 
 private val OnGreen = Color(0xFF2EA043)
+private val PlayedRed = Color(0xFFE53935)
+
+/** A thin line along the bottom of the video that fills with red as it plays: how far along it is, at a glance. */
+@Composable
+private fun PlayedLine(videoId: String, modifier: Modifier = Modifier) {
+    var fraction by remember(videoId) { mutableFloatStateOf(0f) }
+    LaunchedEffect(videoId) {
+        while (true) {
+            val exo = PlayerController.exo
+            fraction = if (exo.currentMediaItem?.mediaId == videoId && exo.duration > 0) (exo.currentPosition.toFloat() / exo.duration).coerceIn(0f, 1f) else 0f
+            delay(500)
+        }
+    }
+    Box(modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.25f))) {
+        Box(Modifier.fillMaxWidth(fraction).height(3.dp).background(PlayedRed))
+    }
+}
+
+/**
+ * Up-and-down drags that start at the left or right edge of the video: [onLeft] and [onRight] get
+ * how far the finger moved, as a fraction of the height (up is positive). Taps and everything
+ * that starts elsewhere go to the player as usual.
+ */
+private fun Modifier.edgeDrags(enabled: Boolean, onLeft: (Float) -> Unit, onRight: (Float) -> Unit, onEnd: () -> Unit): Modifier =
+    if (!enabled) this else pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val edge = size.width * 0.18f
+            val left = down.position.x < edge
+            if (!left && down.position.x < size.width - edge) return@awaitEachGesture
+            var dragging = false
+            var movedX = 0f
+            var movedY = 0f
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                val step = change.positionChange()
+                movedX += step.x
+                movedY += step.y
+                if (!dragging && abs(movedY) > viewConfiguration.touchSlop && abs(movedY) > abs(movedX)) dragging = true
+                if (dragging) {
+                    // a drag over the full height is a little more than the full range
+                    val delta = -step.y / size.height * 1.2f
+                    if (left) onLeft(delta) else onRight(delta)
+                    change.consume()
+                }
+            }
+            if (dragging) onEnd()
+        }
+    }
 
 /** A small icon-only control under the video. [on] tints it green, like the toggles of a saved category. */
 @Composable

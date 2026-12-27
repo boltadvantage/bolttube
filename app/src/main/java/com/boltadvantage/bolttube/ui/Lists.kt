@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.boltadvantage.bolttube.App
 import com.boltadvantage.bolttube.data.Db
+import com.boltadvantage.bolttube.data.Db.DownloadState
+import com.boltadvantage.bolttube.data.Downloads
 import com.boltadvantage.bolttube.data.Video
 import com.boltadvantage.bolttube.playback.PlayerController
 import com.boltadvantage.bolttube.yt.Refresher
@@ -68,6 +70,11 @@ fun VideoMenu(v: Video, expanded: Boolean, onDismiss: () -> Unit, inInboxList: B
         else item("Remove from queue") { App.bg { Db.removeFromQueue(v.id) }; PlayerController.onRemovedFromQueue(v.id) }
         item("Save to…") { saving = true }
         item("Share link") { shareVideo(ctx, v) }
+        when (LocalDownloads.current[v.id]?.state) {
+            null, DownloadState.FAILED -> item("Download") { App.bg { Db.insertVideos(listOf(v)); Downloads.request(v.id) } }
+            DownloadState.DONE -> item("Remove download") { App.bg { Downloads.remove(v.id) } }
+            else -> item("Cancel download") { App.bg { Downloads.remove(v.id) } }
+        }
         if (inInboxList) item("Dismiss") { App.bg { Db.dismissInbox(v.id) } }
         if (v.played) item("Mark as unplayed") { App.bg { Db.markPlayed(v.id, false) } }
         else item("Mark as played") { App.bg { Db.markPlayed(v.id) }; PlayerController.onRemovedFromQueue(v.id) }
@@ -100,6 +107,7 @@ fun InboxScreen(onAdd: () -> Unit) {
                     DropdownMenuItem(text = { Text("Add all to queue") }, onClick = { menu = false; App.bg { Db.inboxAllToQueue() } })
                     DropdownMenuItem(text = { Text("Dismiss all") }, onClick = { menu = false; App.bg { Db.clearInbox() } })
                 }
+                SettingsButton()
             })
         },
         snackbarHost = { SnackbarHost(snack) },
@@ -169,7 +177,7 @@ fun QueueScreen() {
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        })
+        }, actions = { SettingsButton() })
     }) { pad ->
         if (stored != null && list.isEmpty()) {
             Box(Modifier.padding(top = pad.calculateTopPadding())) {

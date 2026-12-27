@@ -128,7 +128,7 @@ fun SaveDialog(v: Video, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var name by remember { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -151,6 +151,7 @@ fun SavedScreen(onOpen: (String) -> Unit) {
     Scaffold(topBar = {
         TopAppBar(title = { Text("Saved") }, actions = {
             IconButton(onClick = { creating = true }) { Icon(Icons.Default.Add, "New category") }
+            SettingsButton()
         })
     }) { pad ->
         val list = categories ?: return@Scaffold

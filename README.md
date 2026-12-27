@@ -19,6 +19,15 @@ positions are stored only on the device. The app talks to YouTube directly and a
 - Regular videos only: Shorts and live streams are left out of the feed.
 - Share a YouTube link to BoltTube to add it to the queue.
 - **Saved** — keep videos in your own categories; a category can play through like a playlist.
+- **Downloads** — download any video for offline viewing, or have videos from subscribed channels
+  download as they enter the queue (off, Wi-Fi only, or any network). Clean-up rules free the
+  space again: after playing (right away, after 7 days, or never), when a video is removed or
+  dismissed, with or without sparing videos in a saved category.
+- **Up next countdown** — when a video ends, a 10 second countdown in the corner lets you cancel
+  the next one. Autoplay can be turned off entirely.
+- **Full screen gestures** — in landscape, slide a thumb up or down the left edge for brightness
+  and the right edge for volume. A thin red line along the bottom shows how far along you are.
+- **Settings** (gear icon) — default speed, quality, autoplay, downloads, categories, sign in/out.
 
 ## When YouTube asks for a sign-in
 
@@ -27,7 +36,7 @@ you're not a bot". BoltTube then works through these steps, stopping at the firs
 
 1. The normal anonymous lookup, at your chosen quality.
 2. An anonymous lookup made the way YouTube's website makes it. This usually plays at 360p.
-3. Only if you have signed in (Channels → menu → Sign in to YouTube): the same lookup with your
+3. Only if you have signed in (Settings → YouTube account): the same lookup with your
    account attached.
 
 The sign-in is optional and happens on Google's own page. BoltTube never sees the password; it

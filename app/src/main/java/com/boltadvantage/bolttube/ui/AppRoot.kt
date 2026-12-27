@@ -33,6 +33,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,6 +75,8 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
     var category by rememberSaveable { mutableStateOf<String?>(null) }
+    var settings by rememberSaveable { mutableStateOf(false) }
+    val downloads by remember { Db.observe { Db.downloads().associateBy { it.videoId } } }.collectAsStateWithLifecycle(emptyMap())
     val playerOpen by activity.openPlayer.collectAsStateWithLifecycle()
     val current by PlayerController.current.collectAsStateWithLifecycle()
     val inboxCount by remember { Db.observe { Db.inbox().size } }.collectAsStateWithLifecycle(0)
@@ -84,6 +87,7 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
 
     LaunchedEffect(current == null) { if (current == null) activity.openPlayer.value = false }
 
+    CompositionLocalProvider(LocalOpenSettings provides { settings = true }, LocalDownloads provides downloads) {
     Box(Modifier.fillMaxSize()) {
         Scaffold(
             bottomBar = {
@@ -126,12 +130,14 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
                 }
             }
         }
+        if (settings) SettingsScreen(onBack = { settings = false })
         if (playerOpen && current != null) PlayerScreen(activity, onClose = { activity.openPlayer.value = false })
         val signingIn by Account.signInOpen.collectAsStateWithLifecycle()
         if (signingIn) SignInFlow()
     }
+    }
 
-    BackHandler(enabled = !playerOpen && (adding || channelId != null || category != null || tab != 0)) {
+    BackHandler(enabled = !playerOpen && !settings && (adding || channelId != null || category != null || tab != 0)) {
         when {
             category != null -> category = null
             adding -> adding = false
@@ -145,6 +151,7 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
 private fun MiniPlayer(v: Video, onOpen: () -> Unit) {
     val playing = rememberIsPlaying()
     val loading by PlayerController.loading.collectAsStateWithLifecycle()
+    val upNext by PlayerController.upNext.collectAsStateWithLifecycle()
     var progress by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(v.id) {
         while (true) {
@@ -162,7 +169,10 @@ private fun MiniPlayer(v: Video, onOpen: () -> Unit) {
                 Thumbnail(v.copy(duration = 0, positionMs = 0), Modifier.width(80.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(v.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(v.channelName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        upNext?.let { "Next video in ${it.seconds} · tap to cancel" } ?: v.channelName,
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (loading) CircularProgressIndicator(Modifier.padding(12.dp).width(24.dp).height(24.dp), strokeWidth = 2.dp)
                 else IconButton(onClick = { PlayerController.toggle() }) {

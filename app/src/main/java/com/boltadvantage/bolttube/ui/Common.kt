@@ -43,6 +43,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import com.boltadvantage.bolttube.data.Db
+import com.boltadvantage.bolttube.data.Db.DownloadState
 import com.boltadvantage.bolttube.data.Video
 
 @Composable
@@ -93,6 +95,9 @@ fun Thumbnail(v: Video, modifier: Modifier = Modifier) {
     }
 }
 
+/** Every download by video id, so rows and menus can show its state without each asking the database. */
+val LocalDownloads = androidx.compose.runtime.compositionLocalOf<Map<String, Db.Download>> { emptyMap() }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VideoRow(
@@ -118,6 +123,14 @@ fun VideoRow(
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (v.played) 0.6f else 1f),
             )
             val sub = listOfNotNull(
+                LocalDownloads.current[v.id]?.let { d ->
+                    when (d.state) {
+                        DownloadState.DONE -> "Downloaded"
+                        DownloadState.RUNNING -> "Downloading ${d.percent}%"
+                        DownloadState.FAILED -> "Download failed"
+                        else -> if (d.wifiOnly) "Waiting for Wi-Fi" else "Download waiting"
+                    }
+                },
                 v.channelName.takeIf { showChannel && it.isNotBlank() },
                 relativeTime(v.publishedAt).takeIf { it.isNotEmpty() },
                 "Played".takeIf { v.played },

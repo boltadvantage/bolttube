@@ -65,7 +65,6 @@ import com.boltadvantage.bolttube.data.Channel
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.data.Video
 import com.boltadvantage.bolttube.playback.PlayerController
-import com.boltadvantage.bolttube.yt.Account
 import com.boltadvantage.bolttube.yt.ChannelHit
 import com.boltadvantage.bolttube.yt.Refresher
 import com.boltadvantage.bolttube.yt.Yt
@@ -122,7 +121,6 @@ fun openLinkSettings(ctx: Context) {
 fun SubscriptionsScreen(onOpen: (String) -> Unit, onAdd: () -> Unit) {
     val channels by remember { Db.observe { Db.channels() } }.collectAsStateWithLifecycle(null)
     val ctx = LocalContext.current
-    val signedIn by Account.signedIn.collectAsStateWithLifecycle()
     var menu by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) App.bg {
@@ -137,14 +135,10 @@ fun SubscriptionsScreen(onOpen: (String) -> Unit, onAdd: () -> Unit) {
         TopAppBar(title = { Text("Subscriptions") }, actions = {
             IconButton(onClick = onAdd) { Icon(Icons.Default.Add, "Add") }
             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+            SettingsButton()
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Import from file…") }, onClick = { menu = false; picker.launch(arrayOf("*/*")) })
                 DropdownMenuItem(text = { Text("Open YouTube links in BoltTube…") }, onClick = { menu = false; openLinkSettings(ctx) })
-                if (signedIn) DropdownMenuItem(text = { Text("Sign out of YouTube") }, onClick = {
-                    menu = false; Account.signOut()
-                    Toast.makeText(ctx, "Signed out. The session was removed from this phone.", Toast.LENGTH_LONG).show()
-                })
-                else DropdownMenuItem(text = { Text("Sign in to YouTube…") }, onClick = { menu = false; Account.signInOpen.value = true })
             }
         })
     }) { pad ->

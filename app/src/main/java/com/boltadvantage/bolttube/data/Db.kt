@@ -53,14 +53,15 @@ object Db {
     private const val CCOLS = "id,name,avatar,added_at,new_action,last_checked"
 
     fun init(ctx: Context) {
-        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 4) {
+        helper = object : SQLiteOpenHelper(ctx, "bolttube.db", null, 5) {
             override fun onCreate(d: SQLiteDatabase) {
                 d.execSQL("CREATE TABLE channels(id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL, new_action INTEGER NOT NULL DEFAULT 0, last_checked INTEGER NOT NULL DEFAULT 0)")
-                d.execSQL("CREATE TABLE videos(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, published_at INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0, queue_pos INTEGER, position_ms INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0)")
+                d.execSQL("CREATE TABLE videos(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, published_at INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0, queue_pos INTEGER, position_ms INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0, played_at INTEGER NOT NULL DEFAULT 0)")
                 d.execSQL("CREATE INDEX videos_channel ON videos(channel_id, published_at)")
                 d.execSQL("CREATE INDEX videos_inbox ON videos(in_inbox)")
                 d.execSQL("CREATE INDEX videos_queue ON videos(queue_pos)")
                 createSaved(d)
+                createDownloads(d)
             }
             override fun onUpgrade(d: SQLiteDatabase, old: Int, new: Int) {
                 if (old < 2) createSaved(d)
@@ -71,6 +72,13 @@ object Db {
                     }
                     if (old < 4) d.execSQL("ALTER TABLE categories ADD COLUMN repeat_all INTEGER NOT NULL DEFAULT 0")
                 }
+                if (old < 5) {
+                    createDownloads(d)
+                    d.execSQL("ALTER TABLE videos ADD COLUMN played_at INTEGER NOT NULL DEFAULT 0")
+                }
+            }
+            private fun createDownloads(d: SQLiteDatabase) {
+                d.execSQL("CREATE TABLE downloads(video_id TEXT PRIMARY KEY, state INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, files TEXT NOT NULL DEFAULT '', height INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0, wifi_only INTEGER NOT NULL DEFAULT 0, error TEXT, added_at INTEGER NOT NULL)")
             }
             private fun createSaved(d: SQLiteDatabase) {
                 d.execSQL("CREATE TABLE categories(name TEXT PRIMARY KEY COLLATE NOCASE, created_at INTEGER NOT NULL, keep_playing INTEGER NOT NULL DEFAULT 0, shuffle INTEGER NOT NULL DEFAULT 0, repeat_all INTEGER NOT NULL DEFAULT 0)")
@@ -154,6 +162,7 @@ object Db {
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         changed()
+        if (appendToQueue.isNotEmpty()) Downloads.queued(appendToQueue.toList())
     }
 
     fun setDuration(id: String, seconds: Long) {
@@ -174,6 +183,7 @@ object Db {
             db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=COALESCE(queue_pos, ?) WHERE id=?", arrayOf<Any>(maxQueuePos() + 1, id))
         }
         changed()
+        Downloads.queued(listOf(id))
     }
 
     /** Moves a video to the very front of the queue: it is the one playing now. */
@@ -181,16 +191,22 @@ object Db {
         db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=? WHERE id=?", arrayOf<Any>(minQueuePos() - 1, id)); changed()
     }
 
-    fun removeFromQueue(id: String) { db.execSQL("UPDATE videos SET queue_pos=NULL WHERE id=?", arrayOf(id)); changed() }
-    fun dismissInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=0 WHERE id=?", arrayOf(id)); changed() }
-    fun restoreInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=1, queue_pos=NULL WHERE id=?", arrayOf(id)); changed() }
-    fun clearInbox() { db.execSQL("UPDATE videos SET in_inbox=0 WHERE in_inbox=1"); changed() }
+    fun removeFromQueue(id: String) { db.execSQL("UPDATE videos SET queue_pos=NULL WHERE id=?", arrayOf(id)); changed(); Downloads.left(listOf(id)) }
+    fun dismissInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=0 WHERE id=?", arrayOf(id)); changed(); Downloads.left(listOf(id)) }
+    fun restoreInbox(id: String) { db.execSQL("UPDATE videos SET in_inbox=1, queue_pos=NULL WHERE id=?", arrayOf(id)); changed(); Downloads.left(listOf(id)) }
+    fun clearInbox() {
+        val ids = inbox().map { it.id }
+        db.execSQL("UPDATE videos SET in_inbox=0 WHERE in_inbox=1"); changed()
+        Downloads.left(ids)
+    }
     fun inboxAllToQueue() {
         // oldest first, so the queue plays in publishing order
-        query("SELECT id FROM videos WHERE in_inbox=1 ORDER BY published_at") { it.getString(0) }.forEach {
+        val ids = query("SELECT id FROM videos WHERE in_inbox=1 ORDER BY published_at") { it.getString(0) }
+        ids.forEach {
             db.execSQL("UPDATE videos SET in_inbox=0, played=0, queue_pos=COALESCE(queue_pos, ?) WHERE id=?", arrayOf(maxQueuePos() + 1, it))
         }
         changed()
+        Downloads.queued(ids)
     }
 
     fun reorderQueue(ids: List<String>, notify: Boolean = true) {
@@ -205,10 +221,55 @@ object Db {
     fun savePosition(id: String, ms: Long) { db.execSQL("UPDATE videos SET position_ms=? WHERE id=?", arrayOf<Any>(ms, id)); changed() }
 
     fun markPlayed(id: String, played: Boolean = true) {
-        if (played) db.execSQL("UPDATE videos SET played=1, position_ms=0, queue_pos=NULL, in_inbox=0 WHERE id=?", arrayOf(id))
+        if (played) db.execSQL("UPDATE videos SET played=1, played_at=?, position_ms=0, queue_pos=NULL, in_inbox=0 WHERE id=?", arrayOf<Any>(System.currentTimeMillis(), id))
         else db.execSQL("UPDATE videos SET played=0 WHERE id=?", arrayOf(id))
         changed()
+        if (played) Downloads.prune()
     }
+
+    // ---- downloads, for watching offline ----
+
+    object DownloadState { const val QUEUED = 0; const val RUNNING = 1; const val DONE = 2; const val FAILED = 3 }
+
+    /**
+     * [files] are names inside the downloads folder: the video (with or without sound) and, if separate, the sound.
+     * [auto] downloads were started by the "download queued videos" setting rather than by hand.
+     */
+    data class Download(
+        val videoId: String, val state: Int, val bytes: Long, val total: Long, val files: List<String>,
+        val height: Int, val auto: Boolean, val wifiOnly: Boolean, val error: String?,
+    ) {
+        val percent get() = if (total > 0) (bytes * 100 / total).toInt().coerceIn(0, 100) else 0
+    }
+    private fun download(c: Cursor) = Download(
+        c.getString(0), c.getInt(1), c.getLong(2), c.getLong(3), c.getString(4).split('|').filter { it.isNotEmpty() },
+        c.getInt(5), c.getInt(6) != 0, c.getInt(7) != 0, c.getString(8),
+    )
+    private const val DCOLS = "video_id,state,bytes,total,files,height,auto,wifi_only,error"
+    fun downloads(): List<Download> = query("SELECT $DCOLS FROM downloads ORDER BY added_at", map = ::download)
+    fun download(videoId: String): Download? = query("SELECT $DCOLS FROM downloads WHERE video_id=?", videoId, map = ::download).firstOrNull()
+    /** Starts over for [videoId]: queued, nothing downloaded yet. */
+    fun queueDownload(videoId: String, auto: Boolean, wifiOnly: Boolean) {
+        db.execSQL(
+            "INSERT OR REPLACE INTO downloads(video_id, state, auto, wifi_only, added_at) VALUES(?, 0, ?, ?, ?)",
+            arrayOf<Any>(videoId, if (auto) 1 else 0, if (wifiOnly) 1 else 0, System.currentTimeMillis()),
+        )
+        changed()
+    }
+    fun updateDownload(videoId: String, state: Int? = null, bytes: Long? = null, total: Long? = null, files: List<String>? = null, height: Int? = null, error: String? = null, auto: Boolean? = null, wifiOnly: Boolean? = null) {
+        val v = ContentValues()
+        state?.let { v.put("state", it) }; bytes?.let { v.put("bytes", it) }; total?.let { v.put("total", it) }
+        files?.let { v.put("files", it.joinToString("|")) }; height?.let { v.put("height", it) }
+        auto?.let { v.put("auto", if (it) 1 else 0) }; wifiOnly?.let { v.put("wifi_only", if (it) 1 else 0) }
+        if (state != null) v.put("error", error)
+        if (v.size() == 0) return
+        if (db.update("downloads", v, "video_id=?", arrayOf(videoId)) > 0) changed()
+    }
+    fun deleteDownload(videoId: String) { if (db.delete("downloads", "video_id=?", arrayOf(videoId)) > 0) changed() }
+    /** Downloads whose video was played at or before [before] (and not marked unplayed since). */
+    fun playedDownloads(before: Long): List<String> =
+        query("SELECT d.video_id FROM downloads d JOIN videos v ON v.id=d.video_id WHERE v.played=1 AND v.played_at<=?", before.toString()) { it.getString(0) }
+    fun isSubscribed(channelId: String): Boolean = query("SELECT 1 FROM channels WHERE id=?", channelId) { 1 }.isNotEmpty()
 
     // ---- saved videos, in categories the user names ("AI", "Solar", ...) ----
     /** [keepPlaying]: tapping a video plays on through the category like a playlist. [shuffle]: in random order. [repeatAll]: start over after the last one. */

@@ -29,6 +29,7 @@ import com.boltadvantage.bolttube.App
 import com.boltadvantage.bolttube.MainActivity
 import com.boltadvantage.bolttube.Prefs
 import com.boltadvantage.bolttube.data.Db
+import com.boltadvantage.bolttube.data.Downloads
 import com.boltadvantage.bolttube.data.Video
 import com.boltadvantage.bolttube.yt.Resolved
 import com.boltadvantage.bolttube.yt.SignInNeeded
@@ -44,6 +45,9 @@ import kotlinx.coroutines.withContext
 
 /** A saved category being played through like a playlist: [ids] in play order, [index] is the one playing. */
 data class PlaylistRun(val category: String, val ids: List<String>, val index: Int)
+
+/** The video that starts in [seconds] unless the user stops it. [run] is set when it belongs to a playlist. */
+class UpNext(val video: Video, val run: PlaylistRun?, val seconds: Int)
 
 /**
  * Owns the one player in the app. The queue lives in the database, not in the player:
@@ -68,6 +72,11 @@ object PlayerController {
      */
     val playlist = MutableStateFlow<PlaylistRun?>(null)
     val loading = MutableStateFlow(false)
+    /** Set during the countdown between two videos. */
+    val upNext = MutableStateFlow<UpNext?>(null)
+    private var countdownJob: Job? = null
+    /** Highest video quality for now. Starts as the default from the settings; the player can change it until the app restarts. */
+    var maxHeight = 720
     val error = MutableStateFlow<String?>(null)
     /** True when [error] is YouTube asking for a sign-in. */
     val needsSignIn = MutableStateFlow(false)
@@ -89,13 +98,14 @@ object PlayerController {
             .setSeekForwardIncrementMs(30_000)
             .build()
         exo.playbackParameters = PlaybackParameters(Prefs.speed)
+        maxHeight = Prefs.maxHeight
         audioOnly.value = Prefs.audioOnly
         applyVideoEnabled()
 
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 idle.value = state == Player.STATE_IDLE
-                if (state == Player.STATE_ENDED) finishCurrent()
+                if (state == Player.STATE_ENDED) onEnded() else cancelCountdown()
                 if (state == Player.STATE_READY) {
                     val v = current.value ?: return
                     val d = exo.duration
@@ -103,7 +113,6 @@ object PlayerController {
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) saveProgress() }
-            override fun onPlaybackParametersChanged(p: PlaybackParameters) { Prefs.speed = p.speed }
             override fun onPlayerError(e: PlaybackException) {
                 saveProgress()
                 error.value = "Playback failed: ${e.errorCodeName}"
@@ -149,6 +158,7 @@ object PlayerController {
     /** Starts [v] now. Without a playlist [run] it becomes the first item of the queue. */
     fun play(v: Video, run: PlaylistRun? = null) {
         saveProgress()
+        cancelCountdown()
         playlist.value = run
         loadJob?.cancel()
         exo.stop()
@@ -162,7 +172,7 @@ object PlayerController {
                 val (stored, resolved) = withContext(Dispatchers.IO) {
                     Db.insertVideos(listOf(v.copy(inInbox = false, queuePos = null)))
                     if (run == null) Db.moveToFront(v.id)
-                    val r = Yt.resolve(v.id, Prefs.maxHeight)
+                    val r = Downloads.local(v.id) ?: Yt.resolve(v.id, maxHeight) // a downloaded copy plays without the network
                     Db.setDuration(v.id, r.duration)
                     (Db.video(v.id) ?: v) to r
                 }
@@ -185,41 +195,98 @@ object PlayerController {
 
     fun toggle() { if (exo.isPlaying) exo.pause() else player.play() }
 
-    /** Marks the playing video as played and moves on to the next one in the queue. */
+    /** What a playlist run plays after its current video, or null at its end. Repeat all starts it over. */
+    private suspend fun afterInPlaylist(run: PlaylistRun): Pair<Video, PlaylistRun>? = withContext(Dispatchers.IO) {
+        var i = run.index + 1
+        while (i < run.ids.size) {
+            Db.video(run.ids[i])?.let { return@withContext it to run.copy(index = i) }
+            i++
+        }
+        // Repeat all: start the category over (reshuffled if Shuffle is on), using the toggles as they are now
+        val options = Db.category(run.category)
+        if (options?.repeatAll != true) return@withContext null
+        val again = Db.savedVideos(run.category).let { if (options.shuffle) it.shuffled() else it }
+        again.firstOrNull()?.let { it to PlaylistRun(run.category, again.map { v -> v.id }, 0) }
+    }
+
+    private fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+        upNext.value = null
+    }
+
+    /**
+     * A video played to its end. With something to follow and the screen in view, the next one
+     * starts after a countdown the user can stop; in the background it starts right away.
+     * With "play next automatically" off, playback stops here instead.
+     */
+    private fun onEnded() {
+        val v = current.value ?: return
+        val run = playlist.value
+        cancelCountdown()
+        countdownJob = scope.launch {
+            val next: Pair<Video, PlaylistRun?>? =
+                if (run != null) afterInPlaylist(run)
+                else withContext(Dispatchers.IO) { Db.queue().firstOrNull { it.id != v.id } }?.let { it to null }
+            when {
+                next == null -> finishCurrent()
+                !Prefs.autoplay -> stopHere()
+                inBackground -> finishCurrent()
+                else -> {
+                    for (s in COUNTDOWN_SECONDS downTo 1) {
+                        upNext.value = UpNext(next.first, next.second, s)
+                        delay(1000)
+                    }
+                    finishCurrent()
+                }
+            }
+        }
+    }
+
+    private const val COUNTDOWN_SECONDS = 10
+
+    /** Ends the current video without starting another. It counts as played; the next one waits, not playing. */
+    fun stopHere() {
+        val v = current.value ?: return
+        val run = playlist.value
+        cancelCountdown()
+        loadJob?.cancel()
+        exo.stop()
+        exo.clearMediaItems()
+        loading.value = false
+        playlist.value = null
+        scope.launch {
+            current.value = withContext(Dispatchers.IO) {
+                if (run == null) Db.markPlayed(v.id)
+                Db.queue().firstOrNull()
+            }
+        }
+    }
+
+    /** Marks the playing video as played and moves on to the next one in the queue (or the playlist). */
     fun finishCurrent() {
         val v = current.value ?: return
+        val planned = upNext.value // what the countdown announced, so that is what plays
+        cancelCountdown()
         loadJob?.cancel()
         exo.stop()
         val run = playlist.value
-        if (run != null) {
-            scope.launch {
-                // next video of the playlist that still exists; after the last one, back to the queue
-                val (index, next) = withContext(Dispatchers.IO) {
-                    var i = run.index + 1
-                    var found: Video? = null
-                    while (i < run.ids.size) { found = Db.video(run.ids[i]); if (found != null) break; i++ }
-                    i to found
-                }
-                // Repeat all: start the category over (reshuffled if Shuffle is on), using the toggles as they are now
-                val again = if (next == null) withContext(Dispatchers.IO) {
-                    val options = Db.category(run.category)
-                    if (options?.repeatAll == true) Db.savedVideos(run.category).let { if (options.shuffle) it.shuffled() else it } else emptyList()
-                } else emptyList()
-                if (next != null) play(next, run.copy(index = index))
-                else if (again.isNotEmpty()) play(again.first(), PlaylistRun(run.category, again.map { it.id }, 0))
+        scope.launch {
+            if (run != null) {
+                val next = planned?.run?.let { planned.video to it } ?: afterInPlaylist(run)
+                if (next != null) play(next.first, next.second)
                 else {
+                    // after the last one, back to the queue
                     stop()
                     current.value = withContext(Dispatchers.IO) { Db.queue().firstOrNull() }
                 }
+            } else {
+                val next = withContext(Dispatchers.IO) {
+                    Db.markPlayed(v.id)
+                    Db.queue().firstOrNull()
+                }
+                if (next != null) play(next) else stop()
             }
-            return
-        }
-        scope.launch {
-            val next = withContext(Dispatchers.IO) {
-                Db.markPlayed(v.id)
-                Db.queue().firstOrNull()
-            }
-            if (next != null) play(next) else stop()
         }
     }
 
@@ -258,7 +325,7 @@ object PlayerController {
     private fun applyVideoEnabled() {
         val off = audioOnly.value || inBackground
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, off)
-            .setMaxVideoSize(Int.MAX_VALUE, Prefs.maxHeight) // matters for adaptive (HLS) streams; others have one quality
+            .setMaxVideoSize(Int.MAX_VALUE, maxHeight) // matters for adaptive (HLS) streams; others have one quality
             .build()
     }
 
