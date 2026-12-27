@@ -7,6 +7,8 @@
 -keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }
 -keep class org.schabi.newpipe.extractor.services.youtube.protos.** { *; }
 -keep class com.google.protobuf.** { *; }
+# The WebView of the link solver calls these by name
+-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }
 -dontwarn org.mozilla.javascript.tools.**
 -dontwarn javax.script.**
 -dontwarn java.beans.**

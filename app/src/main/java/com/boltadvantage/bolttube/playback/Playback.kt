@@ -31,6 +31,7 @@ import com.boltadvantage.bolttube.Prefs
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.data.Video
 import com.boltadvantage.bolttube.yt.Resolved
+import com.boltadvantage.bolttube.yt.SignInNeeded
 import com.boltadvantage.bolttube.yt.Yt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +69,8 @@ object PlayerController {
     val playlist = MutableStateFlow<PlaylistRun?>(null)
     val loading = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
+    /** True when [error] is YouTube asking for a sign-in. */
+    val needsSignIn = MutableStateFlow(false)
     val audioOnly = MutableStateFlow(false)
     /** False while nothing is loaded into the player (e.g. right after the app starts). */
     val idle = MutableStateFlow(true)
@@ -152,6 +155,8 @@ object PlayerController {
         current.value = v
         loading.value = true
         error.value = null
+        needsSignIn.value = false
+        applyVideoEnabled()
         loadJob = scope.launch {
             try {
                 val (stored, resolved) = withContext(Dispatchers.IO) {
@@ -170,6 +175,7 @@ object PlayerController {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                needsSignIn.value = e is SignInNeeded
                 error.value = e.message ?: e.javaClass.simpleName
             } finally {
                 if (loadJob?.isCancelled != true) loading.value = false
@@ -251,7 +257,9 @@ object PlayerController {
 
     private fun applyVideoEnabled() {
         val off = audioOnly.value || inBackground
-        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, off).build()
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, off)
+            .setMaxVideoSize(Int.MAX_VALUE, Prefs.maxHeight) // matters for adaptive (HLS) streams; others have one quality
+            .build()
     }
 
     /** Reloads the playing video, e.g. after the quality setting changed. */
@@ -259,7 +267,7 @@ object PlayerController {
 
     private fun mediaSource(ctx: Context, v: Video, r: Resolved): MediaSource {
         // same HTTP client as the lookups, so streams are fetched from the address they were issued to
-        val http = OkHttpDataSource.Factory(Yt.http).setUserAgent(Yt.UA)
+        val http = OkHttpDataSource.Factory(Yt.http).setUserAgent(r.userAgent)
         val factory = ChunkedDataSource.Factory(DefaultDataSource.Factory(ctx, http))
         val meta = MediaMetadata.Builder().setTitle(v.title).setArtist(v.channelName)
             .setArtworkUri(Uri.parse("https://i.ytimg.com/vi/${v.id}/hqdefault.jpg")).build()

@@ -18,6 +18,21 @@ positions are stored only on the device. The app talks to YouTube directly and a
   speed up to 3×, quality cap, audio-only mode (video isn't downloaded in the background).
 - Regular videos only: Shorts and live streams are left out of the feed.
 - Share a YouTube link to BoltTube to add it to the queue.
+- **Saved** — keep videos in your own categories; a category can play through like a playlist.
+
+## When YouTube asks for a sign-in
+
+On some connections (VPNs especially) YouTube refuses anonymous playback with "Sign in to confirm
+you're not a bot". BoltTube then works through these steps, stopping at the first that plays:
+
+1. The normal anonymous lookup, at your chosen quality.
+2. An anonymous lookup made the way YouTube's website makes it. This usually plays at 360p.
+3. Only if you have signed in (Channels → menu → Sign in to YouTube): the same lookup with your
+   account attached.
+
+The sign-in is optional and happens on Google's own page. BoltTube never sees the password; it
+keeps the resulting session in its private storage, leaves it out of backups, and sends it with
+nothing except step 3. Feeds, search, thumbnails and all other playback stay anonymous.
 
 ## Install
 
@@ -34,6 +49,7 @@ Needs JDK 17 and the Android SDK.
 ## Credits and license
 
 YouTube access is provided by [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor);
-playback by AndroidX Media3. Licensed under the GPL-3.0 (see `LICENSE`).
+playback by AndroidX Media3. The website-style lookup uses the solver from
+[yt-dlp/ejs](https://github.com/yt-dlp/ejs) (`app/src/main/assets/ejs`, Unlicense, release 0.9.0). Licensed under the GPL-3.0 (see `LICENSE`).
 
 BoltTube is not affiliated with YouTube or Google.

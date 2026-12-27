@@ -11,7 +11,9 @@ import org.schabi.newpipe.extractor.channel.ChannelInfoItem
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.AudioTrackType
@@ -26,7 +28,7 @@ data class FeedEntry(val id: String, val title: String, val publishedAt: Long)
 data class Feed(val author: String?, val entries: List<FeedEntry>)
 
 /** Where to load a video from. Either separate video + audio, one combined url, or an HLS manifest. */
-data class Resolved(val video: String?, val audio: String?, val hls: String?, val duration: Long, val height: Int)
+data class Resolved(val video: String?, val audio: String?, val hls: String?, val duration: Long, val height: Int, val userAgent: String = Yt.UA)
 
 /** All talking to YouTube happens here. Every function blocks: call from a background thread. */
 object Yt {
@@ -146,9 +148,28 @@ object Yt {
         }
     }
 
+    /** True when the normal anonymous lookup failed because YouTube asked for a sign-in. */
+    private fun wantsSignIn(e: Throwable?): Boolean = when (e) {
+        null -> false
+        is SignInConfirmNotBotException, is AgeRestrictedContentException -> true
+        else -> e.cause !== e && wantsSignIn(e.cause)
+    }
+
+    /** Test builds only: a file named "force_web" in the app's files folder makes every lookup use the fallback. */
+    private val forceFallback: Boolean
+        get() = com.boltadvantage.bolttube.App.instance.let {
+            it.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && java.io.File(it.filesDir, "force_web").exists()
+        }
+
+    /** The normal lookup, or null when YouTube wants a sign-in for it (the [Web] fallback takes over then). */
+    private fun streamInfo(id: String): StreamInfo? =
+        if (forceFallback) null else try { StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id") } catch (e: Exception) { if (wantsSignIn(e)) null else throw e }
+
     /** Looks up a single video, for links shared into the app. */
     fun video(id: String): Video {
-        val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+        val info = streamInfo(id) ?: return Web.resolve(id).let {
+            Video(id = id, channelId = it.channelId, channelName = it.channelName, title = it.title, publishedAt = System.currentTimeMillis(), duration = it.duration)
+        }
         return Video(
             id = id,
             channelId = info.uploaderUrl?.let(::channelIds)?.firstOrNull() ?: "",
@@ -161,7 +182,7 @@ object Yt {
 
     /** Picks the streams to play: best video up to [maxHeight] plus the best original-language audio. */
     fun resolve(id: String, maxHeight: Int): Resolved {
-        val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+        val info = streamInfo(id) ?: return Web.resolve(id).let { Resolved(it.muxed, null, it.hls, it.duration, it.height, it.ua) }
 
         val audios = info.audioStreams.filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
         val original = audios.filter { it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL }.ifEmpty { audios }

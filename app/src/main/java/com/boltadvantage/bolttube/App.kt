@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.yt.RefreshWorker
+import com.boltadvantage.bolttube.yt.Account
 import com.boltadvantage.bolttube.yt.Yt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ class App : Application() {
         instance = this
         Db.init(this)
         Yt.init()
+        Account.init()
         RefreshWorker.schedule(this)
     }
 

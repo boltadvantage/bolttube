@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity() {
         App.bg {
             val video = runCatching {
                 Db.video(id) ?: Yt.video(id).also { Db.insertVideos(listOf(it)) }
-            }.getOrNull()
+            }.onFailure { android.util.Log.w("BoltTube", "link lookup failed", it) }.getOrNull()
             if (video != null && !opened) Db.addToQueue(id)
             runOnUiThread {
                 when {

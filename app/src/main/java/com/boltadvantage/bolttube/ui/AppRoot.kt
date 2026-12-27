@@ -53,6 +53,7 @@ import com.boltadvantage.bolttube.MainActivity
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.data.Video
 import com.boltadvantage.bolttube.playback.PlayerController
+import com.boltadvantage.bolttube.yt.Account
 import kotlinx.coroutines.delay
 
 /** True while the player is actually playing. */
@@ -126,6 +127,8 @@ fun AppRoot(activity: MainActivity) = BoltTheme {
             }
         }
         if (playerOpen && current != null) PlayerScreen(activity, onClose = { activity.openPlayer.value = false })
+        val signingIn by Account.signInOpen.collectAsStateWithLifecycle()
+        if (signingIn) SignInFlow()
     }
 
     BackHandler(enabled = !playerOpen && (adding || channelId != null || category != null || tab != 0)) {

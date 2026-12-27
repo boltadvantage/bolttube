@@ -7,7 +7,7 @@ import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +20,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
@@ -29,11 +32,10 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -66,12 +68,15 @@ import com.boltadvantage.bolttube.MainActivity
 import com.boltadvantage.bolttube.Prefs
 import com.boltadvantage.bolttube.data.Db
 import com.boltadvantage.bolttube.playback.PlayerController
+import com.boltadvantage.bolttube.yt.Account
 
 @Composable
 fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
     val current by PlayerController.current.collectAsStateWithLifecycle()
     val loading by PlayerController.loading.collectAsStateWithLifecycle()
     val error by PlayerController.error.collectAsStateWithLifecycle()
+    val needsSignIn by PlayerController.needsSignIn.collectAsStateWithLifecycle()
+    val signedIn by Account.signedIn.collectAsStateWithLifecycle()
     val audioOnly by PlayerController.audioOnly.collectAsStateWithLifecycle()
     val idle by PlayerController.idle.collectAsStateWithLifecycle()
     val queue by remember { Db.observe { Db.queue() } }.collectAsStateWithLifecycle(emptyList())
@@ -131,8 +136,10 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                 Column(Modifier.background(Color.Black.copy(alpha = 0.8f)).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(it, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                     Row {
-                        TextButton(onClick = { PlayerController.reload() }) { Text("Retry") }
-                        TextButton(onClick = { PlayerController.finishCurrent() }) { Text("Skip") }
+                        val white = ButtonDefaults.textButtonColors(contentColor = Color.White)
+                        if (needsSignIn) TextButton(onClick = { Account.signInOpen.value = true }, colors = white) { Text(if (signedIn) "Sign in again" else "Sign in") }
+                        TextButton(onClick = { PlayerController.reload() }, colors = white) { Text("Retry") }
+                        TextButton(onClick = { PlayerController.finishCurrent() }, colors = white) { Text("Skip") }
                     }
                 }
             }
@@ -156,21 +163,18 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Minimize") }
             }
             Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Modifier.padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 var saving by remember { mutableStateOf(false) }
                 val isSaved by remember(v.id) { Db.observe { Db.savedIn(v.id).isNotEmpty() } }.collectAsStateWithLifecycle(false)
-                FilterChip(
-                    selected = isSaved, onClick = { saving = true }, label = { Text(if (isSaved) "Saved" else "Save") },
-                    leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, null) },
-                )
+                SmallIcon(if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, if (isSaved) "Saved" else "Save", on = isSaved) { saving = true }
                 if (saving) SaveDialog(v, onDismiss = { saving = false })
-                AssistChip(onClick = { shareVideo(activity, v) }, label = { Text("Share") }, leadingIcon = { Icon(Icons.Default.Share, null) })
+                SmallIcon(Icons.Default.Share, "Share") { shareVideo(activity, v) }
                 var speed by remember { mutableFloatStateOf(Prefs.speed) }
                 var speedMenu by remember { mutableStateOf(false) }
                 Box {
-                    AssistChip(onClick = { speedMenu = true }, label = { Text("Speed ${trim(speed)}×") })
+                    SmallText("${trim(speed)}×", "Playback speed") { speedMenu = true }
                     DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
                         listOf(0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f).forEach { s ->
                             DropdownMenuItem(text = { Text("${trim(s)}×") }, onClick = { speedMenu = false; speed = s; PlayerController.exo.setPlaybackSpeed(s) })
@@ -180,21 +184,18 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
                 var quality by remember { mutableIntStateOf(Prefs.maxHeight) }
                 var qualityMenu by remember { mutableStateOf(false) }
                 Box {
-                    AssistChip(onClick = { qualityMenu = true }, label = { Text("Up to ${quality}p") })
+                    SmallText("${quality}p", "Highest video quality") { qualityMenu = true }
                     DropdownMenu(expanded = qualityMenu, onDismissRequest = { qualityMenu = false }) {
                         listOf(360, 480, 720, 1080, 1440, 2160).forEach { q ->
-                            DropdownMenuItem(text = { Text("${q}p") }, onClick = {
+                            DropdownMenuItem(text = { Text("Up to ${q}p") }, onClick = {
                                 qualityMenu = false
                                 if (q != quality) { quality = q; Prefs.maxHeight = q; PlayerController.reload() }
                             })
                         }
                     }
                 }
-                FilterChip(
-                    selected = audioOnly, onClick = { PlayerController.setAudioOnly(!audioOnly) },
-                    label = { Text("Audio only") }, leadingIcon = { Icon(Icons.Default.Headphones, null) },
-                )
-                AssistChip(onClick = { PlayerController.finishCurrent() }, label = { Text(if (run != null) "Next" else "Done, next") }, leadingIcon = { Icon(Icons.Default.SkipNext, null) })
+                SmallIcon(Icons.Default.Headphones, "Audio only", on = audioOnly) { PlayerController.setAudioOnly(!audioOnly) }
+                SmallIcon(Icons.Default.SkipNext, if (run != null) "Next" else "Done, play next") { PlayerController.finishCurrent() }
             }
             val r = run
             val upNext = if (r != null) playlistNext else queue.filter { it.id != v.id }
@@ -217,6 +218,25 @@ fun PlayerScreen(activity: MainActivity, onClose: () -> Unit) {
             }
         }
     }
+}
+
+private val OnGreen = Color(0xFF2EA043)
+
+/** A small icon-only control under the video. [on] tints it green, like the toggles of a saved category. */
+@Composable
+private fun SmallIcon(icon: ImageVector, label: String, on: Boolean = false, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(40.dp)) {
+        Icon(icon, label, Modifier.size(22.dp), tint = if (on) OnGreen else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** A small text-only control under the video, e.g. "1×" or "720p". */
+@Composable
+private fun SmallText(text: String, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(CircleShape).clickable(onClickLabel = label, onClick = onClick).defaultMinSize(minWidth = 40.dp, minHeight = 40.dp).padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(text, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant) }
 }
 
 private fun trim(f: Float): String = if (f % 1f == 0f) f.toInt().toString() else f.toString()

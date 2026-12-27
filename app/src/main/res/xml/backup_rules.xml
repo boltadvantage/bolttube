@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The YouTube sign-in never leaves the phone, not even in a backup -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="account.xml" />
+</full-backup-content>
