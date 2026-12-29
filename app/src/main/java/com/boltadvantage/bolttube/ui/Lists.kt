@@ -36,6 +36,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import com.boltadvantage.bolttube.yt.Account
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +62,26 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 @Composable
 fun VideoMenu(v: Video, expanded: Boolean, onDismiss: () -> Unit, inInboxList: Boolean = false) {
     var saving by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val failure = LocalDownloads.current[v.id]?.takeIf { it.state == DownloadState.FAILED }
+    if (failed && failure != null) {
+        val signedIn by Account.signedIn.collectAsStateWithLifecycle()
+        AlertDialog(
+            onDismissRequest = { failed = false },
+            title = { Text(if (failure.needsSignIn) "YouTube wants a sign-in" else "Download failed") },
+            text = {
+                Text(
+                    failure.reason + if (failure.needsSignIn && !signedIn) "\n\nYou can try again later or on another VPN server, or sign in. The sign-in is only used to look up videos YouTube refuses otherwise. BoltTube sends no playback reports, so they should not show up in your watch history."
+                    else "",
+                )
+            },
+            confirmButton = {
+                if (failure.needsSignIn && !signedIn) TextButton(onClick = { failed = false; Account.signInOpen.value = true }) { Text("Sign in") }
+                else TextButton(onClick = { failed = false; App.bg { Downloads.request(v.id) } }) { Text("Retry") }
+            },
+            dismissButton = { TextButton(onClick = { failed = false }) { Text("Close") } },
+        )
+    }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     if (saving) SaveDialog(v, onDismiss = { saving = false })
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
@@ -71,7 +94,11 @@ fun VideoMenu(v: Video, expanded: Boolean, onDismiss: () -> Unit, inInboxList: B
         item("Save to…") { saving = true }
         item("Share link") { shareVideo(ctx, v) }
         when (LocalDownloads.current[v.id]?.state) {
-            null, DownloadState.FAILED -> item("Download") { App.bg { Db.insertVideos(listOf(v)); Downloads.request(v.id) } }
+            null -> item("Download") { App.bg { Db.insertVideos(listOf(v)); Downloads.request(v.id) } }
+            DownloadState.FAILED -> {
+                item("Retry download") { App.bg { Downloads.request(v.id) } }
+                item("Why the download failed") { failed = true }
+            }
             DownloadState.DONE -> item("Remove download") { App.bg { Downloads.remove(v.id) } }
             else -> item("Cancel download") { App.bg { Downloads.remove(v.id) } }
         }

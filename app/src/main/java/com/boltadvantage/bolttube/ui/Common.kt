@@ -127,7 +127,7 @@ fun VideoRow(
                     when (d.state) {
                         DownloadState.DONE -> "Downloaded"
                         DownloadState.RUNNING -> "Downloading ${d.percent}%"
-                        DownloadState.FAILED -> "Download failed"
+                        DownloadState.FAILED -> if (d.needsSignIn) "Download needs sign-in" else "Download failed"
                         else -> if (d.wifiOnly) "Waiting for Wi-Fi" else "Download waiting"
                     }
                 },

@@ -169,6 +169,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 "On this phone",
                 listOfNotNull(
                     "$done video${if (done == 1) "" else "s"}", megabytes(used), "$waiting still downloading".takeIf { waiting > 0 },
+                    downloads.count { it.needsSignIn }.let { n -> "$n need a sign-in".takeIf { n > 0 } },
+                    downloads.count { it.state == DownloadState.FAILED && !it.needsSignIn }.let { n -> "$n failed".takeIf { n > 0 } },
                 ).joinToString(" · "),
             ) { if (downloads.isNotEmpty()) TextButton(onClick = { confirmDeleteAll = true }) { Text("Delete all") } }
             if (confirmDeleteAll) AlertDialog(

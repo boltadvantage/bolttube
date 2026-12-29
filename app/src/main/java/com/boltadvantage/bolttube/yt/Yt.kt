@@ -156,10 +156,12 @@ object Yt {
     }
 
     /** Test builds only: a file named "force_web" in the app's files folder makes every lookup use the fallback. */
-    private val forceFallback: Boolean
-        get() = com.boltadvantage.bolttube.App.instance.let {
-            it.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && java.io.File(it.filesDir, "force_web").exists()
-        }
+    private val forceFallback: Boolean get() = testSwitch("force_web")
+
+    /** Debug builds only: a file of this name in the app's files folder turns a test behaviour on. */
+    internal fun testSwitch(name: String): Boolean = com.boltadvantage.bolttube.App.instance.let {
+        it.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 && java.io.File(it.filesDir, name).exists()
+    }
 
     /** The normal lookup, or null when YouTube wants a sign-in for it (the [Web] fallback takes over then). */
     private fun streamInfo(id: String): StreamInfo? =
@@ -181,8 +183,8 @@ object Yt {
     }
 
     /** Picks the streams to play: best video up to [maxHeight] plus the best original-language audio. */
-    fun resolve(id: String, maxHeight: Int): Resolved {
-        val info = streamInfo(id) ?: return Web.resolve(id).let { Resolved(it.muxed, null, it.hls, it.duration, it.height, it.ua) }
+    fun resolve(id: String, maxHeight: Int, wantFile: Boolean = false): Resolved {
+        val info = streamInfo(id) ?: return Web.resolve(id, wantFile).let { Resolved(it.muxed, null, it.hls, it.duration, it.height, it.ua) }
 
         val audios = info.audioStreams.filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
         val original = audios.filter { it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL }.ifEmpty { audios }

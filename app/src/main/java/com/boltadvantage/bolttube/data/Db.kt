@@ -235,11 +235,17 @@ object Db {
      * [files] are names inside the downloads folder: the video (with or without sound) and, if separate, the sound.
      * [auto] downloads were started by the "download queued videos" setting rather than by hand.
      */
+    /** Marks the stored error of a download that YouTube refused without a sign-in. */
+    const val SIGN_IN = "sign-in:"
     data class Download(
         val videoId: String, val state: Int, val bytes: Long, val total: Long, val files: List<String>,
         val height: Int, val auto: Boolean, val wifiOnly: Boolean, val error: String?,
     ) {
         val percent get() = if (total > 0) (bytes * 100 / total).toInt().coerceIn(0, 100) else 0
+        /** It failed because YouTube wants a sign-in on this connection. */
+        val needsSignIn get() = state == DownloadState.FAILED && error?.startsWith(SIGN_IN) == true
+        /** Why it failed, in words for the user. */
+        val reason get() = error?.removePrefix(SIGN_IN)?.ifBlank { null } ?: "The download didn't finish."
     }
     private fun download(c: Cursor) = Download(
         c.getString(0), c.getInt(1), c.getLong(2), c.getLong(3), c.getString(4).split('|').filter { it.isNotEmpty() },

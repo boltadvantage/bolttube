@@ -29,6 +29,8 @@ object Account {
     fun save(cookieHeader: String) {
         p.edit().putString("cookies", cookieHeader).apply()
         signedIn.value = true
+        // downloads that were waiting for exactly this get another go
+        com.boltadvantage.bolttube.App.bg { com.boltadvantage.bolttube.data.Downloads.retryFailed() }
     }
 
     fun signOut() {

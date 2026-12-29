@@ -85,7 +85,7 @@ object Web {
     private fun solve(ps: PlayerScript, n: List<String>, sig: List<String>) =
         Solver.solve(ps.id, n, sig) { ps.code ?: get(scriptUrl(ps.id)) }.also { ps.code = null } // the solver keeps its own prepared copy
 
-    private fun playback(id: String, signedIn: Boolean): WebPlayback {
+    private fun playback(id: String, signedIn: Boolean, wantFile: Boolean): WebPlayback {
         val ps = playerScript()
         fun result(json: JSONObject, hls: String?, muxed: String?, height: Int, ua: String): WebPlayback {
             val d = json.optJSONObject("videoDetails")
@@ -96,9 +96,10 @@ object Web {
         }
 
         // 1. the desktop site, as Safari: for some videos it offers an adaptive stream in every quality
-        val web = ask(id, "WEB", "1", SAFARI, ps, signedIn)
-        val hls = web.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty()
-        if (hls.isNotEmpty()) {
+        // (skipped for a download, which needs a file)
+        val web = if (wantFile) null else ask(id, "WEB", "1", SAFARI, ps, signedIn)
+        val hls = web?.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty()
+        if (web != null && hls.isNotEmpty()) {
             val n = Regex("""/n/([^/]+)/""").find(hls)?.groupValues?.get(1) ?: return result(web, hls, null, 0, SAFARI)
             return result(web, hls.replace("/n/$n/", "/n/${solve(ps, listOf(n), emptyList()).first.getValue(n)}/"), null, 0, SAFARI)
         }
@@ -129,13 +130,21 @@ object Web {
     }
 
     /** Signed out first; with the sign-in only if YouTube refuses that and there is one. */
-    fun resolve(id: String): WebPlayback {
-        val anonymous = try { return playback(id, false) } catch (e: Refused) { e }
+    fun resolve(id: String, wantFile: Boolean = false): WebPlayback {
+        if (Yt.testSwitch("force_refuse")) throw SignInNeeded("YouTube won't play this without a sign-in on your current connection. That is common on a VPN. (test)")
+        var anonymous = try { return playback(id, false, wantFile) } catch (e: Refused) { e }
+        // A refusal is sometimes only about the connection the question went over (seen right after a
+        // large download): ask once more on a fresh one before believing it.
+        for (pause in longArrayOf(1500)) {
+            Yt.http.connectionPool.evictAll()
+            Thread.sleep(pause)
+            anonymous = try { return playback(id, false, wantFile) } catch (e: Refused) { e }
+        }
         if (!Account.signedIn.value) {
             throw SignInNeeded("YouTube won't play this without a sign-in on your current connection. That is common on a VPN. (${anonymous.reason})")
         }
         try {
-            return playback(id, true)
+            return playback(id, true, wantFile)
         } catch (e: Refused) {
             throw SignInNeeded("YouTube refused this video even with your sign-in: ${e.reason}. Signing in again may help.")
         }

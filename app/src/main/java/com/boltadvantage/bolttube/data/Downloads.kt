@@ -25,9 +25,11 @@ import com.boltadvantage.bolttube.Prefs
 import com.boltadvantage.bolttube.data.Db.DownloadState
 import com.boltadvantage.bolttube.playback.ChunkedDataSource
 import com.boltadvantage.bolttube.yt.Resolved
+import com.boltadvantage.bolttube.yt.SignInNeeded
 import com.boltadvantage.bolttube.yt.Yt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -135,28 +137,47 @@ object Downloads {
 
     /** Works through the waiting downloads. [unmetered]: Wi-Fi-only ones may run too. */
     suspend fun runPending(unmetered: Boolean) = oneAtATime.withLock {
-        val tried = HashSet<String>()
+        // YouTube sometimes refuses for a minute or two after a few quick downloads, so a failure
+        // is tried again later, after the others, before it is reported.
+        val attempts = HashMap<String, Int>()
         while (true) {
-            val next = Db.downloads().firstOrNull {
-                (it.state == DownloadState.QUEUED || it.state == DownloadState.RUNNING) && (unmetered || !it.wifiOnly) && it.videoId !in tried
-            } ?: break
-            tried += next.videoId
+            val next = Db.downloads().filter {
+                (it.state == DownloadState.QUEUED || it.state == DownloadState.RUNNING) && (unmetered || !it.wifiOnly) && (attempts[it.videoId] ?: 0) < ATTEMPTS
+            }.minByOrNull { attempts[it.videoId] ?: 0 } ?: break
+            val attempt = (attempts[next.videoId] ?: 0) + 1
+            attempts[next.videoId] = attempt
             try {
                 downloadOne(next.videoId)
+                delay(2_000) // a breath between videos
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("BoltTube", "download of ${next.videoId} failed", e)
-                Db.updateDownload(next.videoId, state = DownloadState.FAILED, error = e.message ?: e.javaClass.simpleName)
+                android.util.Log.w("BoltTube", "download of ${next.videoId} failed (try $attempt)", e)
+                if (Db.download(next.videoId) == null) continue
+                if (attempt < ATTEMPTS) {
+                    Db.updateDownload(next.videoId, state = DownloadState.QUEUED)
+                    delay(30_000L * attempt)
+                } else {
+                    val message = e.message ?: e.javaClass.simpleName
+                    Db.updateDownload(next.videoId, state = DownloadState.FAILED, error = if (e is SignInNeeded) Db.SIGN_IN + message else message)
+                }
             }
         }
+    }
+
+    private const val ATTEMPTS = 3
+
+    /** Puts every failed download back in line, e.g. after signing in. */
+    fun retryFailed() {
+        Db.downloads().filter { it.state == DownloadState.FAILED }.forEach { Db.updateDownload(it.videoId, state = DownloadState.QUEUED) }
+        schedule()
     }
 
     private class Removed : Exception()
 
     private suspend fun downloadOne(id: String) = withContext(Dispatchers.IO) {
         Db.updateDownload(id, state = DownloadState.RUNNING)
-        val r = Yt.resolve(id, Prefs.maxHeight)
+        val r = Yt.resolve(id, Prefs.maxHeight, wantFile = true)
         if (r.hls != null) throw IOException("YouTube only offers this video as a live-style stream, which can't be downloaded")
         val urls = listOfNotNull(r.video, r.audio)
         // the format is part of the name, so a half-finished file is only continued with the same format
